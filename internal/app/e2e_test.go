@@ -46,7 +46,7 @@ func (p *pc) env() []string {
 			e = append(e, x)
 		}
 	}
-	return append(e, "HOME="+p.home, "GIT_CONFIG_GLOBAL="+filepath.Join(p.home, "gitconfig"), "GIT_CONFIG_NOSYSTEM=1")
+	return append(e, "HOME="+p.home, "GIT_CONFIG_GLOBAL="+filepath.Join(p.home, "gitconfig"), "GIT_CONFIG_NOSYSTEM=1", "TERM=dumb")
 }
 
 func (p *pc) try(args ...string) (string, int) {
@@ -280,6 +280,7 @@ func TestNewsIsInjectedOnce(t *testing.T) {
 	if s := ctx(a.hook("claude", "sA", "UserPromptSubmit", nil)); s != "" {
 		t.Fatal("told twice", s)
 	}
+	b.eventually("tom-1 is known", func() bool { return strings.Contains(b.jam("status"), "tom-1") })
 	b.jam("say", "--to", "tom-1", "is the jump done?")
 	a.eventually("message", func() bool {
 		got = ctx(a.hook("claude", "sA", "PostToolUse", map[string]any{"tool_name": "Read"}))

@@ -18,6 +18,9 @@ import (
 	"syscall"
 	"time"
 
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+
 	"jam/internal/gitx"
 	"jam/internal/hub"
 )
@@ -88,6 +91,13 @@ func (c *Client) print(q Req) (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	if looks && show(q, res, c.run.Port) {
+		return res.Code, nil
+	}
+	if looks {
+		generic(orStr(res.Text, "Done."))
+		return res.Code, nil
+	}
 	if q.Flags["json"] != "" {
 		b, _ := json.MarshalIndent(map[string]any{"ok": res.OK, "text": res.Text, "data": res.Data}, "", "  ")
 		fmt.Println(string(b))
@@ -121,6 +131,7 @@ var spec = map[string]map[string]bool{
 	"join":      {"name": true, "branch": true, "poll": true, "no-hooks": false, "no-godot": false, "foreground": false},
 	"stop":      {},
 	"status":    {},
+	"watch":     {},
 	"sync":      {},
 	"say":       {"to": true, "re": true, "quiet": false},
 	"inbox":     {},
@@ -258,6 +269,9 @@ func shorthand(argv []string, in, out *os.File) ([]string, error) {
 	r, err := openHere()
 	if err == nil {
 		if _, ok := client(r); ok {
+			if looks && terminal(in) {
+				return []string{"watch"}, nil
+			}
 			return []string{"status"}, nil
 		}
 	}
@@ -275,6 +289,25 @@ func shorthand(argv []string, in, out *os.File) ([]string, error) {
 		if _, err := loadConfig(r); !errors.Is(err, errNotSetUp) {
 			return []string{"start"}, nil // it ran here before
 		}
+	}
+	if looks && terminal(in) {
+		if err != nil {
+			r = nil
+		}
+		a, err := welcome(r, dir)
+		if errors.Is(err, errCancelled) {
+			put("", "  "+sDim.Render("Nothing was changed."), "")
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		asked = a.claude
+		l := []string{"start", "--branch", a.branch, "--name", a.name}
+		if a.url != "" {
+			l = append(l, a.url)
+		}
+		return l, nil
 	}
 	with := "only on this computer until you give it a git address"
 	if err == nil {
@@ -300,6 +333,9 @@ func shorthand(argv []string, in, out *os.File) ([]string, error) {
 	return []string{"start", "--branch", b}, nil
 }
 
+// asked holds what the welcome form learned about Claude Code.
+var asked *bool
+
 func terminal(f *os.File) bool {
 	fi, err := f.Stat()
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0 && fi.Name() != "null"
@@ -308,9 +344,19 @@ func terminal(f *os.File) bool {
 // Main runs one command and returns the exit code: 0 fine, 1 failed,
 // 2 used wrongly, 4 nothing arrived in time or offline.
 func Main(argv []string) int {
+	looks = rich(map[string]string{})
+	complain := func(err error) {
+		if errors.Is(err, errCancelled) {
+			put("", "  "+sDim.Render("Nothing was changed."), "")
+		} else if looks {
+			_, _ = lipgloss.Fprintln(os.Stderr, "\n"+hang(cross(lit(plainLines(err.Error()))), 92)+"\n")
+		} else {
+			fmt.Fprintln(os.Stderr, "jam: "+err.Error())
+		}
+	}
 	argv, err := shorthand(argv, os.Stdin, os.Stdout)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "jam: "+err.Error())
+		complain(err)
 		return 1
 	}
 	if argv == nil {
@@ -333,6 +379,7 @@ func Main(argv []string) int {
 	}
 	args, flags, err := parseArgs(cmd, argv[1:])
 	if err == nil {
+		looks = rich(flags)
 		if flags["help"] != "" {
 			args, cmd = []string{cmd}, "help"
 		}
@@ -341,7 +388,7 @@ func Main(argv []string) int {
 			return code
 		}
 	}
-	fmt.Fprintln(os.Stderr, "jam: "+err.Error())
+	complain(err)
 	var x exitErr
 	if errors.As(err, &x) {
 		return x.code
@@ -370,9 +417,12 @@ func dispatch(cmd string, args []string, flags map[string]string) (int, error) {
 		fmt.Println("jam " + Version)
 		return 0, nil
 	case "upgrade":
+		if looks {
+			return 0, fancyUpgrade(flags["check"] != "")
+		}
 		return printed(upgrade(flags["check"] != ""))
 	case "start", "join":
-		o := startOpts{name: flags["name"], branch: flags["branch"], noHooks: flags["no-hooks"] != "", noGodot: flags["no-godot"] != "", foreground: flags["foreground"] != ""}
+		o := startOpts{name: flags["name"], branch: flags["branch"], noHooks: flags["no-hooks"] != "", noGodot: flags["no-godot"] != "", foreground: flags["foreground"] != "", claude: asked}
 		if flags["poll"] != "" {
 			f, err := strconv.ParseFloat(strings.TrimSuffix(flags["poll"], "s"), 64)
 			if err != nil || f < 0.5 {
@@ -430,20 +480,20 @@ func dispatch(cmd string, args []string, flags map[string]string) (int, error) {
 			return 1, err
 		}
 		if _, ok := client(r); !ok {
-			fmt.Println("jam was not running.")
+			printLine("jam was not running.")
 			return 0, nil
 		}
 		if err := stopDaemon(r); err != nil {
 			return 1, err
 		}
-		fmt.Println("jam stopped. Your files stay as they are; start again with: jam start")
+		printLine("jam stopped. Your files stay as they are; start again with: jam start")
 		return 0, nil
 	case "setup":
 		if flags["allow"] != "" {
 			if err := allowClaude(r); err != nil {
 				return 1, err
 			}
-			fmt.Println("Claude Code may now run the everyday jam commands in this project without asking.")
+			printLine("Claude Code may now run the everyday jam commands in this project without asking.")
 			return 0, nil
 		}
 		return setup(r, args, flags["remove"] != "")
@@ -466,8 +516,54 @@ func dispatch(cmd string, args []string, flags map[string]string) (int, error) {
 			fmt.Fprintln(os.Stderr, "Could not open a browser here.")
 		}
 	}
+	if cmd == "watch" {
+		if looks && terminal(os.Stdin) {
+			return watch(r, c)
+		}
+		cmd = "status"
+	}
+	if looks && terminal(os.Stdin) {
+		q, filled, err := ask(c, cmd, args)
+		if err != nil {
+			return 1, err
+		}
+		if filled {
+			args = q.Args
+			for k, v := range q.Flags {
+				flags[k] = v
+			}
+		}
+	}
 	cwd, _ := os.Getwd()
 	return c.print(Req{As: whoAmI(flags), Cwd: cwd, Cmd: cmd, Args: args, Flags: flags})
+}
+
+// printLine reports one finished thing.
+func printLine(t string) {
+	if looks {
+		put("  " + yep(lit(t)))
+		return
+	}
+	fmt.Println(t)
+}
+
+// note prints a remark between the checks.
+func note(t string) {
+	if looks {
+		w, _ := termSize()
+		put(hang(sAmber.Render("!")+" "+lit(t), min(w, 96)))
+		return
+	}
+	fmt.Println("note " + t)
+}
+
+// plainLines keeps the lines of a text, but nothing a terminal would obey.
+func plainLines(s string) string {
+	ls := strings.Split(ansi.Strip(s), "\n")
+	for i, l := range ls {
+		ls[i] = plain(l)
+	}
+	return strings.Join(ls, "\n")
 }
 
 // older compares version numbers such as 0.9.2 and 0.10.0.
@@ -508,6 +604,9 @@ func ensure(r *gitx.Repo, cfg Config) (*Client, error) {
 }
 
 func set(r *gitx.Repo, cfg Config, args []string) (int, error) {
+	if len(args) == 0 && looks {
+		return settings(r, cfg)
+	}
 	if len(args) == 0 {
 		fmt.Printf("name   %s\npoll   %v   (seconds between looks at the server; 0 = automatic)\ncheck  %s   (command run after changes from others arrive)\nsecrets %v   (share files such as .env)\ngodot  %v\nport   %d\n\nChange with: jam set KEY VALUE. These settings only apply to this computer.\n", cfg.Human, cfg.Poll, orStr(cfg.Check, "none"), cfg.AllowSecrets, cfg.Godot, cfg.Port)
 		return 0, nil
@@ -554,7 +653,7 @@ func set(r *gitx.Repo, cfg Config, args []string) (int, error) {
 			return 1, err
 		}
 	}
-	fmt.Println("Saved.")
+	printLine("Saved.")
 	return 0, nil
 }
 
@@ -600,9 +699,9 @@ func setup(r *gitx.Repo, args []string, remove bool) (int, error) {
 			return 1, err
 		}
 		if remove {
-			fmt.Printf("%s: disconnected\n", a)
+			printLine(a + ": disconnected")
 		} else {
-			fmt.Printf("%s: ready. Restart sessions that are already open.\n", a)
+			printLine(a + ": ready. Restart sessions that are already open.")
 		}
 	}
 	return 0, nil
@@ -612,7 +711,11 @@ func printed(t string, err error) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	fmt.Println(t)
+	if looks {
+		told(t)
+	} else {
+		fmt.Println(t)
+	}
 	return 0, nil
 }
 
@@ -788,13 +891,27 @@ func result(r *gitx.Repo, cfg Config, f map[string]string) (string, string, erro
 
 func doctor(r *gitx.Repo) (int, error) {
 	bad := 0
+	if looks {
+		put("", "  "+title("Checkup", ""), "")
+	}
 	line := func(ok bool, f string, a ...any) {
 		m := "ok   "
 		if !ok {
 			m = "FIX  "
 			bad++
 		}
-		fmt.Println(m + fmt.Sprintf(f, a...))
+		t := fmt.Sprintf(f, a...)
+		if looks {
+			w, _ := termSize()
+			if t = lit(plainLines(t)); ok {
+				t = yep(t)
+			} else {
+				t = cross(t)
+			}
+			put(hang(t, min(w, 96)))
+			return
+		}
+		fmt.Println(m + t)
 	}
 	v, _ := gitx.Exec("", gitx.Opt{}, "version")
 	if err := gitx.CheckVersion(); err != nil {
@@ -846,7 +963,7 @@ func doctor(r *gitx.Repo) (int, error) {
 			any = true
 			line(json.Valid(b), "%s hooks are installed", k)
 			if k == "claude" && !claudeAllowed(r) {
-				fmt.Println("note Claude Code asks (or refuses, depending on your settings) before it runs jam commands. To allow them here: jam setup claude --allow")
+				note("Claude Code asks (or refuses, depending on your settings) before it runs jam commands. To allow them here: jam setup claude --allow")
 			}
 			if i := strings.Index(string(b), " hook "+k+" event"); i > 0 {
 				p := string(b)[:i]
@@ -874,8 +991,16 @@ func doctor(r *gitx.Repo) (int, error) {
 		line(strings.Contains(string(b), pluginRes), "Godot plugin is enabled in %s", filepath.Join(g, "project.godot"))
 	}
 	if bad > 0 {
+		if looks {
+			put("", "  "+sAmber.Bold(true).Render(fmt.Sprintf("%d thing(s) to fix", bad)), "")
+			return 1, nil
+		}
 		fmt.Printf("\n%d thing(s) to fix.\n", bad)
 		return 1, nil
+	}
+	if looks {
+		put("", "  "+sGreen.Bold(true).Render("All good"), "")
+		return 0, nil
 	}
 	fmt.Println("\nAll good.")
 	return 0, nil
@@ -1026,7 +1151,9 @@ func wakeMain(r *gitx.Repo, key string) int {
 
 func guide(args []string) error {
 	t, err := guideText(args)
-	if err == nil {
+	if err == nil && looks {
+		fancyGuide(t)
+	} else if err == nil {
 		fmt.Println(t)
 	}
 	return err
@@ -1035,12 +1162,13 @@ func guide(args []string) error {
 const helpText = `jam: work on one project together, live, with people and their agents.
 
 GET GOING
-  jam                                start here; if it runs already: show the status
+  jam                                start here; if it runs already: the live view
   jam GIT-ADDRESS [folder]           copy a shared project and start
       --branch NAME                  branch for the automatic commits (default: jam,
                                      or the one the others use)
       --name NAME                    what others call you
   jam stop                           stop syncing
+  jam watch                          the live view (the same as jam alone)
   jam status                         who is here and is everything in sync?
   jam doctor                         find out what is wrong
   jam upgrade [--check]              get the newest version of jam
@@ -1067,9 +1195,9 @@ DECISIONS
 HISTORY
   jam log | jam history FILE | jam restore FILE VERSION | jam restore --deleted
   jam sync | jam pause | jam resume
-  jam milestone "text"               save this state on main as one clean commit; the jam goes on
+  jam milestone "text"               one clean commit on main; the jam goes on
   jam milestone                      list them
-  jam finish [--onto BRANCH] [-m "text"] [--push]   the end: the result as one clean commit
+  jam finish [--push]                the end: the result as one clean commit (--onto BRANCH, -m "text")
 
 DASHBOARD (read-only; agents change it by editing files)
   jam dashboard [--open]             address and list of widgets
@@ -1081,21 +1209,33 @@ MORE
   jam setup claude [--allow] | codex | opencode | gemini | cursor | mcp | agents-md | godot
   jam run PROGRAM [ARGS]             start a terminal agent so that it can be woken up
   jam mcp                            the MCP server (agent programs start this)
-  jam logs, jam version
+  jam logs | jam version
 
 Every command takes --json, and --as NAME for agents that jam cannot recognise.`
 
 func help(args []string) error {
 	if len(args) == 0 {
+		if looks {
+			fancyHelp(helpText)
+			return nil
+		}
 		fmt.Println(helpText)
 		return nil
 	}
 	if spec[args[0]] == nil {
 		return exitErr{2, "unknown command " + args[0] + "." + suggest(args[0])}
 	}
+	if looks {
+		put("", "  "+title("jam "+args[0], ""), "")
+	}
 	for _, l := range strings.Split(helpText, "\n") {
 		if strings.Contains(l, "jam "+args[0]) || strings.HasPrefix(l, "      --") && args[0] == "start" {
-			fmt.Println(strings.TrimSpace(l))
+			if l = strings.TrimSpace(l); looks {
+				c, d, _ := strings.Cut(l, "  ")
+				put("  "+sCmd.Render(c), "    "+sDim.Render(strings.TrimSpace(d)))
+				continue
+			}
+			fmt.Println(l)
 		}
 	}
 	var l []string
@@ -1107,6 +1247,10 @@ func help(args []string) error {
 	}
 	sort.Strings(l)
 	if len(l) > 0 {
+		if looks {
+			put("", "  "+sDim.Render("Options  ")+strings.Join(l, "  "), "")
+			return nil
+		}
 		fmt.Println("Options: " + strings.Join(l, "  "))
 	}
 	return nil

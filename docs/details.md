@@ -45,9 +45,15 @@ The first start of OpenCode in a project can take a minute with an empty screen:
 - `.env` files, private keys and files over 95 MB are not shared. `jam guide sync` has the full list.
 - Close Claude Code sessions before removing jam. To disconnect: `jam stop`, then `jam setup claude codex opencode gemini cursor --remove`.
 
+## In the terminal
+
+`jam` alone opens a live view: the team, open conflicts and questions, and a timeline. Keys: `m` message, `a` answer, `s` milestone, `p` pause, `d` dashboard, `q` close. `jam say`, `jam answer`, `jam resolve` and `jam set` ask for what you leave out.
+
+Agents, pipes and `--json` get plain text. `JAM_PLAIN=1` gives it to you too, `NO_COLOR=1` only drops the colours.
+
 ## Build and test
 
     ./build.sh
     go test ./...
 
-The tests simulate two and three computers with real git repositories and the real program. Bundled libraries, both MIT: goldmark and creack/pty (see `third/`).
+The tests simulate two and three computers with real git repositories and the real program. The libraries it uses are in `vendor/`, each with its license.

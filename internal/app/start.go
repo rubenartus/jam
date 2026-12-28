@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"charm.land/huh/v2"
+
 	"jam/internal/gitx"
 	"jam/internal/hub"
 )
@@ -57,9 +59,8 @@ type startOpts struct {
 	noHooks, noGodot       bool
 	poll                   float64
 	foreground             bool
+	claude                 *bool // asked before: may Claude Code use jam?
 }
-
-func say(f string, a ...any) { fmt.Printf(f+"\n", a...) }
 
 func start(o startOpts) error {
 	if err := gitx.CheckVersion(); err != nil {
@@ -86,9 +87,14 @@ func start(o startOpts) error {
 			}
 		}
 		if o.url != "" && emptyDir(dir) {
-			say("Copying the project into %s ...", dir)
+			if !looks {
+				say("Copying the project into %s ...", dir)
+			}
 			_ = os.Remove(filepath.Join(dir, ".DS_Store"))
-			if _, err := gitx.Exec("", gitx.Opt{Timeout: 30 * time.Minute}, "clone", "--quiet", o.url, dir); err != nil {
+			if err := step("Copying the project into "+plain(dir), func() error {
+				_, err := gitx.Exec("", gitx.Opt{Timeout: 30 * time.Minute}, "clone", "--quiet", o.url, dir)
+				return err
+			}); err != nil {
 				return err
 			}
 		} else {
@@ -123,7 +129,9 @@ func start(o startOpts) error {
 	}
 	if x, ok := client(r); ok { // already running: settings may still change
 		if o.url == "" && o.name == "" && x.run.Version == Version {
-			say("jam is already running here.")
+			if !looks {
+				say("jam is already running here.")
+			}
 			_, _ = x.print(Req{Cmd: "status"})
 			return nil
 		}
@@ -149,7 +157,8 @@ func start(o startOpts) error {
 		remote = ""
 	}
 	if fresh {
-		used, who := branchInUse(r, remote)
+		used, who := "", ""
+		_ = glance("Looking who is here", func() error { used, who = branchInUse(r, remote); return nil })
 		if o.branch == "" && used != "" {
 			o.branch = used
 			if used != "jam" {
@@ -174,7 +183,7 @@ func start(o startOpts) error {
 	}
 	if u := r.Config("remote." + remote + ".url"); remote != "" && u != "" {
 		cfg.Remote = remote
-		if err := joinBranch(r, &cfg, u, fresh); err != nil {
+		if err := step("Connecting to "+plain(redact(u)), func() error { return joinBranch(r, &cfg, u, fresh) }); err != nil {
 			return err
 		}
 	} else {
@@ -233,7 +242,19 @@ func start(o startOpts) error {
 				continue
 			}
 			hooked = append(hooked, map[string]string{"claude": "Claude Code", "codex": "Codex"}[k])
-			if k == "claude" && fresh && !claudeAllowed(r) && terminal(os.Stdin) && terminal(os.Stdout) {
+			if k == "claude" && fresh && !claudeAllowed(r) && (o.claude != nil || looks && terminal(os.Stdin)) {
+				yes := true
+				if o.claude != nil {
+					yes = *o.claude
+				} else if err := fill(huh.NewGroup(claudeQuestion(&yes))); err != nil {
+					yes = false
+				}
+				if !yes {
+					say("Later: jam setup claude --allow")
+				} else if err := allowClaude(r); err != nil {
+					say("That did not work: %v", err)
+				}
+			} else if k == "claude" && fresh && !claudeAllowed(r) && terminal(os.Stdin) && terminal(os.Stdout) {
 				fmt.Print("May Claude Code use jam here without asking you each time? It covers messages, claims,\nconflicts, history and the like, not starting programs or changing settings. [Y/n] ")
 				l, err := bufio.NewReader(os.Stdin).ReadString('\n')
 				if l = strings.ToLower(strings.TrimSpace(l)); err == nil && (l == "" || l == "y" || l == "yes" || l == "j" || l == "ja") {
@@ -271,7 +292,7 @@ func start(o startOpts) error {
 	if o.foreground {
 		return runDaemon(r)
 	}
-	if err := spawnDaemon(r); err != nil {
+	if err := step("Starting in the background", func() error { return spawnDaemon(r) }); err != nil {
 		return err
 	}
 	x, ok := client(r)
@@ -279,9 +300,16 @@ func start(o startOpts) error {
 		return errors.New("jam started but does not answer. See: jam logs")
 	}
 	// The first sync may be large; wait for it so that "started" means started.
-	res, err := x.call(Req{Cmd: "sync"})
-	if err != nil {
+	var res Res
+	if err := step("Syncing for the first time", func() (err error) {
+		res, err = x.call(Req{Cmd: "sync"})
 		return err
+	}); err != nil {
+		return err
+	}
+	if looks {
+		started(r, cfg, x.run.Port, res.Text, hooked, fresh)
+		return nil
 	}
 	say("")
 	say("jam is running. You are %s.", cfg.Human)

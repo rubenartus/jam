@@ -56,7 +56,7 @@ func upgrade(only bool) (string, error) {
 	if want == "" {
 		return "", fmt.Errorf("version %s has no program for %s on %s", v, runtime.GOOS, runtime.GOARCH)
 	}
-	b, err := fetch(c, base+name, 200<<20)
+	b, err := fetchShow(c, base+name, 200<<20, upgradeProgress)
 	if err != nil {
 		return "", err
 	}
@@ -108,7 +108,27 @@ func newest(c *http.Client) (string, error) {
 	return tag, nil
 }
 
+// upgradeProgress hears how much of the download is there.
+var upgradeProgress func(have, all int64)
+
 func fetch(c *http.Client, u string, limit int64) ([]byte, error) {
+	return fetchShow(c, u, limit, nil)
+}
+
+type counter struct {
+	r         io.Reader
+	have, all int64
+	f         func(int64, int64)
+}
+
+func (c *counter) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.have += int64(n)
+	c.f(c.have, c.all)
+	return n, err
+}
+
+func fetchShow(c *http.Client, u string, limit int64, f func(int64, int64)) ([]byte, error) {
 	r, err := c.Get(u)
 	if err != nil {
 		return nil, err
@@ -117,7 +137,11 @@ func fetch(c *http.Client, u string, limit int64) ([]byte, error) {
 	if r.StatusCode != 200 {
 		return nil, fmt.Errorf("%s: %s", u, r.Status)
 	}
-	b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	var body io.Reader = r.Body
+	if f != nil {
+		body = &counter{r: r.Body, all: r.ContentLength, f: f}
+	}
+	b, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if int64(len(b)) > limit {
 		return nil, fmt.Errorf("%s is larger than expected", u)
 	}

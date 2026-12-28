@@ -923,10 +923,12 @@ func (e *Engine) Sync(network bool) Result {
 			_, _ = e.commit()
 		}
 		// Then fetch: who is around matters even while file sync is paused.
-		if err := e.fetch(); err != nil {
+		err := e.fetch()
+		if e.heal(err) { // newer versions of git notice damage here already
+			err = e.fetch()
+		}
+		if e.NetErr = ""; err != nil {
 			e.NetErr = err.Error()
-		} else {
-			e.NetErr = ""
 		}
 	}
 	if err := e.preflight(); err != nil {
@@ -993,6 +995,9 @@ func (e *Engine) Sync(network bool) Result {
 			continue
 		}
 		if err != nil {
+			if e.heal(err) {
+				continue
+			}
 			e.NetErr = err.Error()
 			break
 		}
