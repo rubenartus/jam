@@ -1,0 +1,14 @@
+<!doctype html><html data-theme="{{THEME}}"><meta charset="utf-8"><style>
+:root{color-scheme:light dark;--ink:light-dark(#1c2321,#e6ebe8);--dim:light-dark(#5c6864,#9aa6a1);--card:light-dark(#fff,#1d2422);--line:light-dark(#d9dfdc,#33403b);--accent:light-dark(#1f6f8b,#74c0d8);--good:light-dark(#2b7a4b,#6fcf97);--warn:light-dark(#96620a,#e9b44c);--bad:light-dark(#b3372f,#f08a80)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+html,body{margin:0;background:transparent;color:var(--ink);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}body{padding:1px;overflow-wrap:anywhere}*{box-sizing:border-box}
+</style><script>
+for(const k of["RTCPeerConnection","webkitRTCPeerConnection","RTCDataChannel","WebTransport"])try{Object.defineProperty(window,k,{value:undefined,writable:false,configurable:false})}catch{}
+(()=>{let last=null;const fns=[];
+window.jam={onUpdate(f){fns.push(f);if(last)f(last)},file:p=>"/files/"+p.split("/").map(encodeURIComponent).join("/")};
+addEventListener("message",e=>{if(e.source!==parent||!e.data||!e.data.jam)return;last=e.data.jam;for(const f of fns){try{f(last)}catch(x){fail(x)}}});
+const fail=x=>parent.postMessage({jamError:String(x&&x.message||x)},"*");
+addEventListener("error",e=>fail(e.message));addEventListener("unhandledrejection",e=>fail(e.reason));
+const size=()=>parent.postMessage({jamHeight:Math.ceil(document.body?document.body.getBoundingClientRect().height+2:0)},"*");
+addEventListener("load",()=>{size();new ResizeObserver(size).observe(document.body);parent.postMessage({jamReady:1},"*")});})();
+</script>
