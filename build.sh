@@ -2,7 +2,7 @@
 # Builds all four programs into dist/. Needs only Go 1.24 or newer.
 set -e
 cd "$(dirname "$0")"
-v=${1:-0.8.0}
+v=${1:-0.8.1}
 case "$v" in # it ends up in the build flags, and "jam upgrade" must be able to compare it
   *[!0-9A-Za-z.-]*) echo "$v is not a version. Use one like 0.7.1" >&2; exit 1 ;;
   [0-9]*.[0-9]*) ;;

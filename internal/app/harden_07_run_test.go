@@ -81,7 +81,8 @@ func TestRunPutsTheTerminalBack(t *testing.T) {
 		end.Stop()
 		_ = c.Wait()
 		f.Close()
-		if s := out.String(); !strings.Contains(s, " icanon") || !strings.Contains(s, " echo") || !strings.Contains(s, "code ") {
+		// Some versions of stty print one setting per line.
+		if s := " " + strings.Join(strings.Fields(out.String()), " ") + " "; !strings.Contains(s, " icanon ") || !strings.Contains(s, " echo ") || !strings.Contains(s, " code ") {
 			t.Errorf("%v: %s", sig, s)
 		}
 	}

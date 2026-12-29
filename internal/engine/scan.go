@@ -265,6 +265,13 @@ func (e *Engine) unripe(ch []gitx.Change, young []string) (ps []string) {
 			continue
 		}
 		now, err := e.see(c.Path)
+		// A folder with nothing but ignored files counts as ignored, until
+		// something else comes into it: look again.
+		for d := c.Path; err == nil && d != "."; d = path.Dir(d) {
+			if e.ignored[d] {
+				e.ignored = nil
+			}
+		}
 		if o := e.seen[c.Path]; y[c.Path] || err != nil || now != o.s && !o.busy {
 			ps = append(ps, c.Path)
 		}

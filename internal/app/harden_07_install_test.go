@@ -179,6 +179,9 @@ func TestInstallerOnOddComputers(t *testing.T) {
 			}
 		}
 		for _, c := range []struct{ out, want string }{{"curl wget", "curl or wget"}, {"sha256sum shasum openssl", "needed to check"}} {
+			if sh == "busybox sh" {
+				continue // it can have these programs built in
+			}
 			s := newSetup(t)
 			s.sh, s.leaveOut = sh, c.out
 			if text, code := s.run(); code == 0 || !strings.Contains(text, c.want) || installed(s) {
@@ -207,7 +210,8 @@ func TestInstallerOnOddComputers(t *testing.T) {
 	}
 	if runtime.GOOS == "linux" && os.Getuid() != 0 {
 		s := newSetup(t)
-		_ = os.MkdirAll(filepath.Join(s.home, ".local/bin"), 0o555)
+		_ = os.MkdirAll(filepath.Join(s.home, ".local/bin"), 0o755)
+		_ = os.Chmod(filepath.Join(s.home, ".local/bin"), 0o555)
 		if text, code := s.run(); code == 0 || !strings.Contains(text, "may not write") {
 			t.Error(code, text)
 		}

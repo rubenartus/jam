@@ -105,7 +105,9 @@ func start(o startOpts) error {
 			}
 			_ = os.Remove(filepath.Join(dir, ".DS_Store"))
 			if err := step("Copying the project into "+plain(dir), func() error {
-				_, err := gitx.Exec("", gitx.Opt{Timeout: 30 * time.Minute}, "clone", "--quiet", "--", o.url, dir)
+				// Without --no-local git copies the files of a shared folder one by
+				// one, and stops when somebody pushes in that moment.
+				_, err := gitx.Exec("", gitx.Opt{Timeout: 30 * time.Minute}, "clone", "--quiet", "--no-local", "--", o.url, dir)
 				return err
 			}); err != nil {
 				return err
