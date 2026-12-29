@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -57,10 +58,11 @@ func agentShell() bool {
 	return false
 }
 
-// rich says whether to draw for a person.
+// rich says whether to draw for a person. Screen readers (ACCESSIBLE) read
+// plain lines best, without a view that redraws itself.
 func rich(flags map[string]string) bool {
 	t := os.Getenv("TERM")
-	return flags["json"] == "" && flags["as"] == "" && t != "" && t != "dumb" && terminal(os.Stdout) && !agentShell()
+	return flags["json"] == "" && flags["as"] == "" && t != "" && t != "dumb" && os.Getenv("ACCESSIBLE") == "" && terminal(os.Stdout) && !agentShell()
 }
 
 // forms says whether questions can be asked with the keyboard.
@@ -79,6 +81,35 @@ func put(l ...string) { _, _ = lipgloss.Println(strings.Join(l, "\n")) }
 // plain removes everything a terminal could take for a command. File names
 // and texts come from other computers.
 func plain(s string) string { return hub.CleanLine(ansi.Strip(s)) }
+
+// safe keeps the lines of a text and everything one can read, but nothing a
+// terminal would obey and nothing that turns the writing around.
+func safe(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\t':
+			return r
+		case r == '\u2028' || r == '\u2029':
+			return '\n'
+		case unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r):
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// safeJSON is the same for JSON, where nothing may get lost.
+func safeJSON(b []byte) string {
+	var o strings.Builder
+	for _, r := range string(b) {
+		if r != '\n' && (unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r)) {
+			fmt.Fprintf(&o, "\\u%04x", r)
+			continue
+		}
+		o.WriteRune(r)
+	}
+	return o.String()
+}
 
 func gradient(s string, bold bool) string {
 	r := []rune(s)
@@ -285,7 +316,7 @@ func needs(v FullView, w int) []string {
 		add(cAmber, sBold.Render(plain(d.Question)), strings.Join(as, sDim.Render(" · ")))
 	}
 	for _, x := range v.Sync.Waiting {
-		add(cBlue, sPath.Render(plain(x.Path))+" "+sDim.Render(x.Why))
+		add(cBlue, sPath.Render(plain(x.Path))+" "+sDim.Render(plain(x.Why)))
 	}
 	return out
 }
@@ -529,7 +560,7 @@ func show(q Req, res Res, port int) bool {
 			out = append(out, ansi.Truncate(sDim.Render(t.Format("15:04")+"  "+v.Commit)+"  "+who(n)+strings.Repeat(" ", max(1, 10-len(n)))+sPath.Render(plain(strings.TrimPrefix(v.Title, "jam: "+v.By.Human+": ")))+sDim.Render("  "+plain(v.By.Intent)), w-2, "…"))
 		}
 		if len(q.Args) > 0 {
-			out = append(out, "", sDim.Render("Bring one back: ")+sCmd.Render("jam restore "+q.Args[0]+" VERSION"))
+			out = append(out, "", sDim.Render("Bring one back: ")+sCmd.Render("jam restore "+plain(q.Args[0])+" VERSION"))
 		}
 		pad(out)
 		return true
@@ -576,19 +607,19 @@ func show(q Req, res Res, port int) bool {
 			if strings.Contains(l, "problem:") {
 				l = sAmber.Render(plain(l))
 			}
-			out = append(out, lit(l))
+			out = append(out, lit(safe(ansi.Strip(l))))
 		}
 		pad(append(out, "", sDim.Render("Open it: ")+sCmd.Render("jam dashboard --open")))
 		return true
 	case "say", "claim", "release", "intent", "resolve", "ask", "answer", "decide", "restore", "pause", "resume", "sync":
 		ls := strings.SplitN(res.Text, "\n", 2)
-		out := fold(yep(lit(ansi.Strip(ls[0]))), w-2, 0)
+		out := fold(yep(lit(safe(ansi.Strip(ls[0])))), w-2, 0)
 		if q.Cmd == "say" { // the rest is advice for agents
-			out = []string{yep(strings.SplitN(ls[0], ". ", 2)[0])}
+			out = []string{yep(safe(ansi.Strip(strings.SplitN(ls[0], ". ", 2)[0])))}
 		}
 		if len(ls) > 1 {
 			for _, l := range strings.Split(ls[1], "\n") {
-				out = append(out, fold(lit(ansi.Strip(l)), w-2, 2)...)
+				out = append(out, fold(lit(safe(ansi.Strip(l))), w-2, 2)...)
 			}
 		}
 		pad(out)
@@ -600,7 +631,7 @@ func show(q Req, res Res, port int) bool {
 // generic is for everything without a picture: the same words, with colour.
 func generic(t string) {
 	out := []string{""}
-	for _, l := range strings.Split(ansi.Strip(t), "\n") {
+	for _, l := range strings.Split(safe(ansi.Strip(t)), "\n") {
 		out = append(out, strings.TrimRight("  "+lit(l), " "))
 	}
 	put(append(out, "")...)
@@ -608,7 +639,7 @@ func generic(t string) {
 
 // told prints a finished result that has several lines: the first one counts.
 func told(t string) {
-	ls := strings.Split(ansi.Strip(t), "\n")
+	ls := strings.Split(safe(ansi.Strip(t)), "\n")
 	out := []string{"", "  " + yep(lit(ls[0]))}
 	for _, l := range ls[1:] {
 		out = append(out, "    "+sDim.Render(l))
@@ -785,7 +816,7 @@ func (s *spin) set(t string) { s.mu.Lock(); s.text = t; s.mu.Unlock() }
 func say(f string, a ...any) {
 	t := fmt.Sprintf(f, a...)
 	if !looks {
-		fmt.Println(t)
+		fmt.Println(safe(t))
 		return
 	}
 	spinner.mu.Lock()

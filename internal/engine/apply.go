@@ -8,36 +8,66 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"jam/internal/gitx"
 )
 
 // integrate brings the shared branch into this folder.
 func (e *Engine) integrate() (pulled, conflicts int, err error) {
-	remote := e.R.Rev(e.remoteRef())
+	remote, err := e.R.Find(e.remoteRef())
+	if err != nil {
+		return 0, 0, err
+	}
 	if remote == "" {
 		e.st.LastRemote = ""
 		return 0, 0, nil
 	}
-	if e.st.LastRemote != "" && e.st.LastRemote != remote && !e.acceptRemote && !e.R.IsAncestor(e.st.LastRemote, remote) {
-		return 0, 0, e.pause("rewritten", "someone rewrote the history of the shared branch (a force push). To take the new history in anyway: jam resume --accept-remote")
+	if e.st.LastRemote != "" && e.st.LastRemote != remote && !e.acceptRemote {
+		if ok, err := e.R.Has(e.st.LastRemote, remote); err != nil {
+			return 0, 0, err
+		} else if !ok {
+			if e.C.Remote != "" && exists(filepath.Join(e.R.CommonDir(), "shallow")) { // the link may only be missing here
+				e.outside(func() {
+					_, err = e.R.RunOpt(gitx.Opt{Network: true, Timeout: 30 * time.Minute}, "fetch", "--quiet", "--unshallow", "--no-tags", "--no-write-fetch-head", e.C.Remote, "+refs/heads/"+e.C.Branch+":"+e.remoteRef())
+				})
+				if err != nil {
+					return 0, 0, err
+				}
+				return 0, 0, errDirty
+			}
+			return 0, 0, e.pause("rewritten", "someone rewrote the history of the shared branch (a force push). To take the new history in anyway: jam resume --accept-remote")
+		}
 	}
 	if e.st.Pause == "rewritten" {
 		e.unpause()
 	}
-	head := e.R.Rev("HEAD")
+	head, err := e.R.Find("HEAD")
+	if err != nil {
+		return 0, 0, err
+	}
 	if head == remote || head != "" && e.R.IsAncestor(remote, head) {
+		if e.st.Pause == "unsafe" {
+			e.unpause()
+		}
 		e.st.LastRemote = remote
 		return 0, 0, nil
 	}
-	target := remote
+	tip, err := e.inspect(head, remote)
+	if err != nil {
+		return 0, 0, err
+	}
+	if e.st.Pause == "unsafe" {
+		e.unpause()
+	}
+	target := tip
 	var confs []rawConflict
 	if head != "" && !e.R.IsAncestor(head, remote) {
 		var tree string
-		if tree, confs, err = e.mergeCommits(head, remote); err != nil {
+		if tree, confs, err = e.mergeCommits(head, tip); err != nil {
 			return 0, 0, err
 		}
-		id, err := e.R.RunOpt(gitx.Opt{Env: e.identity()}, "commit-tree", tree, "-p", head, "-p", remote, "-m", "jam: merge for "+oneLine(e.C.Human))
+		id, err := e.R.RunOpt(gitx.Opt{Env: e.identity()}, "commit-tree", tree, "-p", head, "-p", tip, "-m", "jam: merge for "+oneLine(e.C.Human))
 		if err != nil {
 			return 0, 0, err
 		}
@@ -47,7 +77,7 @@ func (e *Engine) integrate() (pulled, conflicts int, err error) {
 	fresh := map[string]*Conflict{}
 	for _, rc := range confs {
 		c := &Conflict{ID: e.H.NewConflictID(), Path: rc.Path, Why: rc.Why, At: time.Now().UnixMilli(),
-			Base: rc.Base, Ours: rc.Ours, Theirs: rc.Theirs, Structural: rc.Structural}
+			Base: rc.Base, Ours: rc.Ours, Theirs: rc.Theirs, Structural: rc.Structural, Runs: runsByItself(rc.Path, rc.Theirs.Mode)}
 		c.OursBy = e.lastAuthor(rc.Path, head, remote)
 		c.TheirsBy = e.lastAuthor(rc.Path, remote, head)
 		fresh[rc.Path] = c
@@ -70,6 +100,28 @@ func (e *Engine) integrate() (pulled, conflicts int, err error) {
 	return len(in), len(fresh), nil
 }
 
+// ourselves says who made the version of p on this disk, which may not have
+// been recorded yet.
+func (e *Engine) ourselves(p string) Author {
+	agents, intent := e.H.WhoTouched([]string{p})
+	return Author{Human: e.C.Human, Agent: oneLine(strings.Join(agents, ", ")), Intent: oneLine(intent)}
+}
+
+// plain takes out of a text from a commit what could steer a terminal or start
+// a line of its own in what an agent reads.
+func plain(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return ' '
+	}, s)
+	if r := []rune(s); len(r) > 300 {
+		s = string(r[:299]) + "…"
+	}
+	return oneLine(s)
+}
+
 func parseAuthor(body string) Author {
 	var a Author
 	for _, l := range strings.Split(body, "\n") {
@@ -79,11 +131,11 @@ func parseAuthor(body string) Author {
 		}
 		switch k {
 		case "Jam-Human":
-			a.Human = v
+			a.Human = plain(v)
 		case "Jam-Agent":
-			a.Agent = v
+			a.Agent = plain(v)
 		case "Jam-Intent":
-			a.Intent = v
+			a.Intent = plain(v)
 		}
 	}
 	return a
@@ -101,7 +153,7 @@ func (e *Engine) lastAuthor(p, in, notIn string) Author {
 	name, body, _ := strings.Cut(out, "\x00")
 	a := parseAuthor(body)
 	if a.Human == "" {
-		a.Human = strings.TrimSpace(name)
+		a.Human = plain(name)
 	}
 	return a
 }
@@ -118,24 +170,30 @@ func (e *Engine) incoming(head, target, remote string) []Incoming {
 	for _, c := range ch {
 		real[c.Path] = c.Status
 	}
-	args := []string{"log", "--no-merges", "--no-renames", "--name-status", "-z", "--format=%x01%an%x02%B%x03", remote}
+	args := []string{"log", "--no-merges", "--no-renames", "--name-status", "-z", "--format=" + sepRec + "%H" + sepField + "%an" + sepField + "%B" + sepEnd, remote}
 	if head != "" {
 		args = append(args, "^"+head)
 	}
-	out, err := e.R.Run(args...)
-	if err != nil {
-		return nil
-	}
 	seen := map[string]bool{}
 	var in []Incoming
-	for _, rec := range strings.Split(out, "\x01")[1:] {
-		meta, files, _ := strings.Cut(rec, "\x03")
-		name, body, _ := strings.Cut(meta, "\x02")
+	// A single commit in between may have described billions of files. Then
+	// what changed is still told, only not by whom.
+	out, err := e.R.RunOpt(gitx.Opt{Timeout: 10 * time.Second}, args...)
+	if err != nil {
+		for _, c := range ch {
+			in = append(in, Incoming{Path: c.Path, Status: c.Status})
+		}
+		return in
+	}
+	for _, rec := range strings.Split(out, sepRec)[1:] {
+		meta, files, _ := strings.Cut(rec, sepEnd)
+		id, meta, _ := strings.Cut(meta, sepField)
+		name, body, _ := strings.Cut(meta, sepField)
 		a := parseAuthor(body)
 		if a.Human == "" {
-			a.Human = name
+			a.Human = plain(name)
 		}
-		if a.Human == e.C.Human && strings.Contains(body, "\nJam-Human: ") {
+		if a.Human == e.C.Human && strings.Contains(body, "\nJam-Human: ") && e.madeHere(id) {
 			continue // our own earlier work coming back is not news
 		}
 		f := strings.Split(strings.Trim(files, "\x00\n"), "\x00")
@@ -150,22 +208,53 @@ func (e *Engine) incoming(head, target, remote string) []Incoming {
 	return in
 }
 
+// madeHere reports whether this computer made a commit. Anybody can write our
+// name into one.
+func (e *Engine) madeHere(id string) bool {
+	out, err := e.R.Run("log", "-g", "--format=%H", e.branchRef(), "--")
+	return err != nil || strings.Contains(out, id)
+}
+
 func (e *Engine) disk(p string) string { return filepath.Join(e.R.Root, filepath.FromSlash(p)) }
 
 // readDisk stores the file as it is on disk right now and returns that version.
 func (e *Engine) readDisk(p string) (side, error) {
-	fi, err := os.Lstat(e.disk(p))
-	if errors.Is(err, os.ErrNotExist) || err != nil && strings.Contains(err.Error(), "not a directory") {
-		return side{}, nil
+	s, _, err := e.readDiskAt(p)
+	return s, err
+}
+
+// readDiskAt also tells how to recognise the file again. A file that changes
+// while it is read is read once more.
+func (e *Engine) readDiskAt(p string) (s side, at stamp, err error) {
+	if badPath(p, "") {
+		return side{}, at, fmt.Errorf("%q is not a path of this project", p)
 	}
-	if err != nil {
-		return side{}, err
+	for i := 0; i < 5; i++ {
+		if at, err = e.see(p); err != nil {
+			return side{}, at, err
+		}
+		if at.mode.IsDir() {
+			return side{}, stamp{}, nil
+		}
+		if !fileOrLink(at.mode) || at == (stamp{}) {
+			return side{}, at, nil
+		}
+		if s, err = e.readOnce(p, at.mode); err == nil {
+			var now stamp
+			if now, err = e.see(p); err == nil && now == at {
+				return s, at, nil
+			}
+		}
 	}
-	if fi.IsDir() {
-		return side{}, nil
+	if err == nil {
+		err = errDirty
 	}
+	return side{}, at, err
+}
+
+func (e *Engine) readOnce(p string, m os.FileMode) (side, error) {
 	mode := "100644"
-	if fi.Mode()&os.ModeSymlink != 0 {
+	if m&os.ModeSymlink != 0 {
 		l, err := os.Readlink(e.disk(p))
 		if err != nil {
 			return side{}, err
@@ -173,68 +262,103 @@ func (e *Engine) readDisk(p string) (side, error) {
 		id, err := e.R.HashWrite([]byte(l))
 		return side{"120000", id}, err
 	}
-	if fi.Mode()&0o111 != 0 {
+	if m&0o111 != 0 {
 		mode = "100755"
 	}
 	// --path applies the same line-ending and LFS filters as a normal add.
-	out, err := e.R.Run("hash-object", "-w", "--path="+p, "--", e.disk(p))
+	out, err := e.R.RunOpt(gitx.Opt{Timeout: 10 * time.Minute}, "hash-object", "-w", "--path="+p, "--", e.disk(p))
 	return side{mode, strings.TrimSpace(out)}, err
 }
 
 // writeDisk puts one version of a file on disk through git, so filters apply.
-func (e *Engine) writeDisk(p string, s side) error {
-	if s.ID == "" {
-		err := os.Remove(e.disk(p))
-		if errors.Is(err, os.ErrNotExist) {
-			err = nil
-		}
-		if err == nil {
-			for d := filepath.Dir(e.disk(p)); d != e.R.Root && len(d) > len(e.R.Root); d = filepath.Dir(d) {
-				if os.Remove(d) != nil {
-					break
-				}
-			}
-		}
-		return err
+// want is the file it replaces; false means that somebody changed that just now.
+func (e *Engine) writeDisk(p string, s side, want stamp) (bool, error) {
+	if badPath(p, "") {
+		return false, fmt.Errorf("%q is not a path of this project", p)
 	}
-	if err := os.MkdirAll(filepath.Dir(e.disk(p)), 0o755); err != nil {
-		return err
+	st, err := e.stage()
+	if err != nil {
+		return false, err
+	}
+	defer st.close()
+	if s.ID == "" {
+		if err := st.ready(); err != nil {
+			return false, err
+		}
+		return st.remove(p, want)
+	}
+	if err := os.MkdirAll(filepath.Dir(st.at(p)), 0o755); err != nil {
+		return false, err
 	}
 	if s.Mode == "120000" {
 		b, err := e.R.Blob(s.ID)
 		if err != nil {
-			return err
+			return false, err
 		}
-		_ = os.Remove(e.disk(p))
-		return os.Symlink(string(b), e.disk(p))
+		if err := os.Symlink(string(b), st.at(p)); err != nil {
+			return false, err
+		}
+		return st.swap(p, want)
 	}
-	out, err := e.R.Run("cat-file", "--filters", "--path="+p, s.ID)
+	out, err := e.R.RunOpt(gitx.Opt{Timeout: 30 * time.Minute}, "cat-file", "--filters", "--path="+p, s.ID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	mode := os.FileMode(0o644)
 	if s.Mode == "100755" {
 		mode = 0o755
 	}
-	if err := WriteAtomic(e.disk(p), []byte(out), mode); err != nil {
-		return err
+	if err := os.WriteFile(st.at(p), []byte(out), mode); err != nil {
+		return false, err
 	}
-	return nil
+	return st.swap(p, want)
 }
 
-var notUpToDate = regexp.MustCompile(`not uptodate|would be overwritten|Updating the following directories would lose|local changes`)
+// swap is ready and place for a single file.
+func (s *staging) swap(p string, want stamp) (bool, error) {
+	if err := s.ready(); err != nil {
+		return false, err
+	}
+	ok, err := s.place(p, want)
+	if err != nil {
+		s.left = true
+		return ok, err
+	}
+	again, err := s.late()
+	return ok && len(again) == 0, err
+}
 
 // apply moves the working folder from commit old to commit to.
 func (e *Engine) apply(old, to string, fresh map[string]*Conflict) error {
+	if mark, err := e.gitMark(); err != nil {
+		return err
+	} else if err := e.undisturbed(mark); err != nil {
+		return err
+	}
 	ch, err := e.R.Diff(old, to)
 	if err != nil {
 		return err
 	}
 	unsaved := e.H.Unsaved()
+	needed := e.needed(unsaved)
 	newHeld := map[string]Held{}
 	skip := map[string]side{} // left alone on disk, recorded as the old version
 	materialize := map[string]side{}
-	oldSide := func(p string) side { s, _ := e.R.TreeEntry(old, p); return side(s) }
+	var oldErr error
+	before := map[string]side{}
+	for _, c := range ch {
+		before[c.Path] = side{c.Old[0], c.Old[1]}
+	}
+	oldSide := func(p string) side {
+		if s, ok := before[p]; ok {
+			return s
+		}
+		s, err := e.R.EntryAt(old, p)
+		if err != nil {
+			oldErr = err
+		}
+		return side(s)
+	}
 	for p, c := range fresh {
 		if c.Structural {
 			continue
@@ -270,6 +394,27 @@ func (e *Engine) apply(old, to string, fresh map[string]*Conflict) error {
 			}
 		}
 	}
+	var ps []string
+	for _, c := range ch {
+		ps = append(ps, c.Path)
+	}
+	for _, p := range e.lfsMissing(to, ps) {
+		if e.left == nil {
+			e.left = map[string]string{}
+		}
+		e.left[p] = "lfs"
+	}
+	twins, err := e.twins(to)
+	if err != nil {
+		return err
+	}
+	for p, w := range twins {
+		if _, held := e.st.Held[p]; !held {
+			h := Held{Reason: ReasonLocal, Base: oldSide(p), Twin: w}
+			newHeld[p], skip[p] = h, h.Base
+			e.warnTwin(p, w)
+		}
+	}
 	type local struct{ path string }
 	var strangers []local
 	for _, c := range ch {
@@ -281,41 +426,79 @@ func (e *Engine) apply(old, to string, fresh map[string]*Conflict) error {
 			skip[p] = oldSide(p)
 			continue
 		}
+		if c.Status == "D" && ownFile(p, c.Old[0]) { // no longer shared, but still needed here
+			skip[p] = oldSide(p)
+			continue
+		}
+		if old != "" && c.Status != "D" && runsByItself(p, c.New[0]) {
+			mine, err := e.readDisk(p)
+			if err != nil {
+				return err
+			}
+			if mine.ID != c.New[1] {
+				o := side{c.Old[0], c.Old[1]}
+				x := &Conflict{ID: e.H.NewConflictID(), Path: p, At: time.Now().UnixMilli(), Base: o, Ours: mine, Theirs: side{c.New[0], c.New[1]},
+					Why: whyRuns, Runs: true, Unshared: mine != o, OursBy: Author{Human: e.C.Human}, TheirsBy: e.lastAuthor(p, to, old)}
+				fresh[p] = x
+				newHeld[p] = Held{Reason: ReasonConflict, Base: o, Conflict: x.ID}
+				skip[p] = o
+				continue
+			}
+		}
 		if e.leftOut(p) {
 			o := oldSide(p)
 			newHeld[p] = Held{Reason: ReasonLocal, Base: o}
 			skip[p] = o
 			continue
 		}
+		if scene := needed[p]; scene != "" && c.Status == "D" && !unsaved[p] && !inside(ch, p) {
+			o := oldSide(p)
+			newHeld[p] = Held{Reason: ReasonUnsaved, Base: o, For: scene}
+			skip[p] = o
+			continue
+		}
 		if unsaved[p] && !inside(ch, p) {
 			o := oldSide(p)
+			if l := e.caught(p); len(l) > 0 { // release needs to know what the editor has
+				e.st.Behind[p] = l
+			} else {
+				delete(e.st.Behind, p)
+			}
 			newHeld[p] = Held{Reason: ReasonUnsaved, Base: o}
 			skip[p] = o
 			continue
 		}
+		if l := e.linkOver(p); l != "" && icaseGone[strings.ToLower(l)] {
+			continue // the link makes room for a folder
+		}
 		if c.Status == "A" && exists(e.disk(p)) && !(e.icase && icaseGone[strings.ToLower(p)]) {
 			fi, err := os.Lstat(e.disk(p))
-			if err == nil && !fi.IsDir() {
+			if err == nil && !fi.IsDir() && e.blocker(p) == "" {
 				strangers = append(strangers, local{p})
 			}
 		}
 	}
+	if oldErr != nil {
+		return oldErr
+	}
+	known := map[string]stamp{} // what the update may replace
 	// A file that exists here but was never shared (ignored, or held back)
 	// meets a shared one with the same name.
 	for _, s := range strangers {
-		mine, err := e.readDisk(s.path)
+		mine, at, err := e.readDiskAt(s.path)
 		if err != nil {
 			return err
 		}
-		te, _ := e.R.TreeEntry(to, s.path)
-		if mine.ID == te.ID {
-			if err := os.Remove(e.disk(s.path)); err != nil {
-				return err
-			}
+		te, err := e.R.EntryAt(to, s.path)
+		if err != nil {
+			return err
+		}
+		if mine.ID == te.ID || machineMade(s.path) { // Godot wrote its own a moment ago
+			known[s.path] = at
 			continue
 		}
 		c := &Conflict{ID: e.H.NewConflictID(), Path: s.path, At: time.Now().UnixMilli(), Ours: mine, Theirs: side(te),
-			Why: "this computer had its own, unshared file with this name", OursBy: Author{Human: e.C.Human}}
+			Why: whyStranger, Unshared: true, OursBy: Author{Human: e.C.Human}}
 		c.TheirsBy = e.lastAuthor(s.path, to, old)
 		fresh[s.path] = c
 		newHeld[s.path] = Held{Reason: ReasonConflict, Conflict: c.ID}
@@ -326,6 +509,85 @@ func (e *Engine) apply(old, to string, fresh map[string]*Conflict) error {
 		if target, err = e.editTree(to+"^{tree}", skip); err != nil {
 			return err
 		}
+	}
+	var write, del, links []string
+	for _, c := range ch {
+		p := c.Path
+		if _, left := skip[p]; left {
+			continue
+		}
+		switch {
+		case c.New[0] == "160000":
+			links = append(links, p)
+		case c.New[0] != "":
+			write = append(write, p)
+		}
+		if c.New[0] == "" || c.New[0] == "160000" && c.Old[0] != "160000" && c.Old[0] != "" {
+			del = append(del, p)
+		}
+		if c.Old[0] != "" {
+			at, err := e.see(p)
+			if err != nil {
+				return err
+			}
+			if !at.mode.IsDir() {
+				known[p] = at
+			}
+			if at != (stamp{}) && !e.unchanged(p, at) {
+				return errDirty
+			}
+		}
+	}
+	// Only now ask git whether these files are still what they were: whatever
+	// happens to them from here on shows in their stamp.
+	if old != "" {
+		out, err := e.idx("diff-files", "--name-only", "-z", "--ignore-submodules")
+		if err != nil {
+			return err
+		}
+		touched := map[string]bool{}
+		for _, p := range strings.Split(out, "\x00") {
+			touched[p] = true
+		}
+		for _, p := range append(append([]string{}, write...), del...) {
+			if !touched[p] {
+				continue
+			}
+			if now, at, err := e.readDiskAt(p); err != nil || at != known[p] || now != oldSide(p) {
+				e.block = fmt.Errorf("a file here is in the way of an update: %s keeps changing", p)
+				return errDirty
+			}
+		}
+	}
+	next := e.index() + ".next"
+	defer os.Remove(next)
+	_ = os.Remove(next)
+	_ = os.Remove(next + ".lock") // left by one that was killed
+	if old != "" {                // git replaces an index, it never writes into one
+		if err := os.Link(e.index(), next); err != nil {
+			b, err := os.ReadFile(e.index())
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(next, b, 0o644); err != nil {
+				return err
+			}
+		}
+	}
+	inNext := gitx.Opt{Env: []string{"GIT_INDEX_FILE=" + next}, Timeout: 10 * time.Minute}
+	if _, err := e.R.RunOpt(inNext, "read-tree", "-m", "-i", to); err != nil {
+		return err
+	}
+	st, err := e.stage()
+	if err != nil {
+		return err
+	}
+	defer st.close()
+	if err := st.checkout(next, write); err != nil {
+		return err
+	}
+	if err := st.ready(); err != nil {
+		return err
 	}
 	// Remember what is held before touching anything: if the computer dies
 	// here, the next start still knows not to share those files.
@@ -338,7 +600,7 @@ func (e *Engine) apply(old, to string, fresh map[string]*Conflict) error {
 		}
 		for p, c := range fresh {
 			delete(e.st.Conflicts, c.ID)
-			if c.Why == "this computer had its own, unshared file with this name" {
+			if c.Why == whyStranger || c.Why == whyRuns {
 				delete(fresh, p)
 			}
 		}
@@ -347,16 +609,20 @@ func (e *Engine) apply(old, to string, fresh map[string]*Conflict) error {
 	for _, c := range fresh {
 		e.st.Conflicts[c.ID] = c
 	}
-	if old != "" {
-		e.st.Move = &move{From: old, To: to, Tree: target}
+	e.st.Move = &move{From: old, To: to, Tree: target}
+	for p := range newHeld {
+		e.st.Move.Held = append(e.st.Move.Held, p)
 	}
 	landed := map[string]int64{}
 	was, wasGen := e.st.Behind, e.st.Gen
 	if len(ch) > 0 {
-		e.st.Behind = map[string][]Step{}
-		for p, l := range was {
-			e.st.Behind[p] = append([]Step{}, l...)
+		keep := map[string][]Step{}
+		for p := range was {
+			if l := e.recent(p); len(l) > 0 {
+				keep[p] = append([]Step{}, l...)
+			}
 		}
+		e.st.Behind = keep
 		for _, c := range ch {
 			if _, left := skip[c.Path]; !left {
 				landed[c.Path] = 0
@@ -366,35 +632,63 @@ func (e *Engine) apply(old, to string, fresh map[string]*Conflict) error {
 			}
 		}
 	}
-	if err := e.save(); err != nil {
-		return err
-	}
-	args := []string{"read-tree", "-m", "-u"}
-	if old == "" {
-		empty, err := e.R.RunOpt(gitx.Opt{Stdin: []byte{}}, "mktree")
-		if err != nil {
-			return err
-		}
-		args = append(args, strings.TrimSpace(empty), target)
-	} else {
-		args = append(args, old, target)
-	}
-	if _, err := e.idx(args...); err != nil {
-		e.st.Behind, e.st.Gen = was, wasGen
-		clean := notUpToDate.MatchString(err.Error()) // git looked first and touched nothing
-		if clean {
-			e.st.Move = nil
-		}
+	if err := e.save(); err != nil { // nothing has been touched yet
+		e.st.Behind, e.st.Gen, e.st.Move = was, wasGen, nil
 		undo()
-		_ = os.Remove(e.index())
-		if clean {
-			e.block = fmt.Errorf("a file here is in the way of an update: %s", firstLine(strings.TrimPrefix(err.Error(), "git read-tree: ")))
-			return errDirty
+		return err
+	}
+	// Somebody saved one of these files in this very moment. Their version
+	// stays, and is combined with the new one like that of any held file.
+	anyLate := false
+	late := func(p string) {
+		h := Held{Reason: ReasonLocal, Base: oldSide(p)}
+		newHeld[p], e.st.Held[p] = h, h
+		e.st.Move.Held = append(e.st.Move.Held, p)
+		anyLate = true
+		delete(landed, p)
+		if e.st.Behind[p] = was[p]; len(was[p]) == 0 {
+			delete(e.st.Behind, p)
+		}
+	}
+	move := func() error {
+		for _, p := range del {
+			if ok, err := st.remove(p, known[p]); err != nil {
+				return err
+			} else if !ok {
+				late(p)
+			}
+		}
+		for _, p := range links {
+			if e.blocker(p) == "" {
+				_ = os.MkdirAll(e.disk(p), 0o755)
+			}
+		}
+		for _, p := range write {
+			if ok, err := st.place(p, known[p]); err != nil {
+				return err
+			} else if !ok {
+				late(p)
+			}
+		}
+		again, err := st.late()
+		for _, p := range again {
+			late(p)
 		}
 		return err
+	}
+	if err := move(); err != nil { // what is half done is undone by mend
+		st.left = true
+		e.st.Behind, e.st.Gen = was, wasGen
+		undo()
+		return fmt.Errorf("an update could not be put into the folder: %w", err)
 	}
 	for p, g := range landed {
 		e.H.Wrote(p, g)
+	}
+	if anyLate { // must be known before the branch moves, or they would undo it
+		if err := e.save(); err != nil {
+			return err
+		}
 	}
 	for p, s := range materialize {
 		if !exists(e.disk(p)) {
@@ -403,27 +697,37 @@ func (e *Engine) apply(old, to string, fresh map[string]*Conflict) error {
 			}
 		}
 	}
-	if len(skip) > 0 {
-		now := map[string]side{}
-		for p := range skip {
-			s, _ := e.R.TreeEntry(to, p)
-			now[p] = side(s)
-		}
-		if _, err := e.idxIn(e.indexInfo(now), "update-index", "-z", "--index-info"); err != nil {
-			_ = os.Remove(e.index())
-		}
+	// Lets the next look at the folder, and "git status", go quickly.
+	_, _ = e.R.RunOpt(inNext, "update-index", "-q", "--refresh")
+	if err := os.Rename(next, e.index()); err != nil {
+		return err
 	}
 	if err := e.moveHead(to, old); err != nil {
 		return e.blocked(err)
 	}
+	if err := e.noteShared(to); err != nil {
+		return err
+	}
 	e.st.Move = nil
-	for p, h := range e.st.Held {
-		t, _ := e.R.TreeEntry(to, p)
+	return e.save()
+}
+
+// noteShared remembers what everybody else has now of the files held here.
+func (e *Engine) noteShared(head string) error {
+	now := map[string]*side{}
+	for p := range e.st.Held {
+		t, err := e.R.EntryAt(head, p)
+		if err != nil {
+			return err
+		}
 		s := side(t)
-		h.Shared = &s
+		now[p] = &s
+	}
+	for p, h := range e.st.Held {
+		h.Shared = now[p]
 		e.st.Held[p] = h
 	}
-	return e.save()
+	return nil
 }
 
 func inside(ch []gitx.Change, p string) bool {
@@ -455,6 +759,7 @@ func (e *Engine) release() (bool, error) {
 		return false, nil
 	}
 	unsaved := e.H.Unsaved()
+	needed := e.needed(unsaved)
 	changed := false
 	for p, h := range e.st.Held {
 		if h.Reason == ReasonConflict {
@@ -464,21 +769,94 @@ func (e *Engine) release() (bool, error) {
 			}
 			continue
 		}
-		if unsaved[p] || h.Reason == ReasonLocal && e.leftOut(p) {
+		if h.Reason == ReasonOwn {
 			continue
 		}
-		mine, err := e.readDisk(p)
+		if e.restless[p] { // being saved right now
+			e.growing = true
+			continue
+		}
+		if h.For != "" && needed[p] != "" {
+			if h.For != needed[p] {
+				h.For = needed[p]
+				e.st.Held[p] = h
+			}
+			continue
+		}
+		agent := unsaved[p] && h.Reason == ReasonUnsaved && (e.H.AgentWrote(p) || e.H.Writer(p) == Other)
+		if unsaved[p] && !agent || h.Reason == ReasonLocal && e.leftOut(p) {
+			continue
+		}
+		if h.Twin != "" {
+			if free, err := e.freeTwin(p); err != nil {
+				return false, err
+			} else if free {
+				changed = true
+			}
+			continue
+		}
+		mine, at, err := e.readDiskAt(p)
+		if errors.Is(err, errDirty) {
+			continue // being written right now
+		}
 		if err != nil {
 			return false, err
 		}
-		te, _ := e.R.TreeEntry("HEAD", p)
+		base := h.Base
+		other := agent
+		switch {
+		case mine == h.Base:
+			if agent {
+				continue
+			}
+		case agent:
+			// Somebody else wrote it under the editor, which would replace that
+			// with its next save. So it goes on now, and the save is combined.
+			e.land(p, h.Base, mine)
+		case e.foreign(p):
+			other = true // the editor still has an older version
+		default:
+			// Saved by an editor that may not even have had the version from
+			// before the wait.
+			l := e.st.Behind[p]
+			if e.H.EditorOpen() {
+				l = e.caught(p)
+			}
+			if len(l) > 0 {
+				base = l[0].Base
+			}
+			// What it has already, whatever jam knows of that, is no change of its own.
+			for _, x := range l {
+				if r, err := e.merge3(p, base, mine, x.Disk); err != nil || r.ID != mine.ID || x.Disk.ID == "" {
+					break
+				}
+				base = x.Disk
+			}
+		}
+		te, err := e.R.EntryAt("HEAD", p)
+		if err != nil {
+			return false, err
+		}
 		theirs := side(te)
-		r, merr := e.merge3(p, h.Base, mine, theirs)
+		if s, over := e.replaced(p); over { // an agent wrote it just before the save
+			if both, err := e.merge3(p, h.Base, s, theirs); err == nil {
+				theirs = both
+			} else if e.isClash(err) {
+				e.savedOver(p, s)
+			} else {
+				e.remember(p, s)
+				return false, err
+			}
+		}
+		r, merr := e.merge3(p, base, mine, theirs)
+		if merr != nil && !e.isClash(merr) {
+			return false, merr
+		}
 		if merr != nil {
-			c := &Conflict{ID: e.H.NewConflictID(), Path: p, Why: merr.Error(), At: time.Now().UnixMilli(), Base: h.Base, Ours: mine, Theirs: theirs,
-				OursBy: Author{Human: e.C.Human}, TheirsBy: e.lastAuthor(p, "HEAD", "")}
+			c := &Conflict{ID: e.H.NewConflictID(), Path: p, Why: merr.Error(), At: time.Now().UnixMilli(), Base: base, Ours: mine, Theirs: theirs,
+				OursBy: e.ourselves(p), TheirsBy: e.lastAuthor(p, "HEAD", "")}
 			e.st.Conflicts[c.ID] = c
-			e.st.Held[p] = Held{Reason: ReasonConflict, Base: h.Base, Conflict: c.ID, Shared: &theirs}
+			e.st.Held[p] = Held{Reason: ReasonConflict, Base: base, Conflict: c.ID, Shared: &theirs}
 			if err := e.save(); err != nil {
 				return false, err
 			}
@@ -487,16 +865,17 @@ func (e *Engine) release() (bool, error) {
 			continue
 		}
 		if r != mine {
-			if again, _ := e.readDisk(p); again != mine {
-				continue // saved again this very moment
-			}
-			if err := e.writeDisk(p, r); err != nil {
+			if ok, err := e.writeDisk(p, r, at); err != nil {
 				return false, err
+			} else if !ok {
+				continue // saved again this very moment
 			}
 		}
 		// The editor has now what it saved, which may be less than what is there.
-		delete(e.st.Behind, p)
-		if r != mine {
+		if !other && mine != h.Base {
+			delete(e.st.Behind, p)
+		}
+		if r != mine || other {
 			e.H.Wrote(p, e.land(p, mine, r))
 		}
 		delete(e.st.Held, p)
@@ -508,6 +887,14 @@ func (e *Engine) release() (bool, error) {
 	return false, nil
 }
 
+// savedOver keeps what an agent wrote and an editor replaced, if both cannot be
+// combined.
+func (e *Engine) savedOver(p string, s side) {
+	if f := e.keep(p, s); f != "" {
+		e.H.Warn("kept", fmt.Sprintf("Godot saved over an agent's edit of %s, and both changed the same place. The agent's version is in %s", p, f))
+	}
+}
+
 func (e *Engine) BundleDir(id string) string {
 	return filepath.Join(e.R.Root, ".jam", "local", "conflicts", id)
 }
@@ -516,6 +903,9 @@ func (e *Engine) BundleDir(id string) string {
 // them, together with a merge attempt that marks the exact spots.
 func (e *Engine) writeBundle(c *Conflict) {
 	dir := e.BundleDir(c.ID)
+	if e.ownFolder() != nil {
+		return
+	}
 	_ = os.RemoveAll(dir)
 	if os.MkdirAll(dir, 0o755) != nil {
 		return
@@ -577,6 +967,9 @@ var markerRe = regexp.MustCompile(`(?m)^(<<<<<<< |>>>>>>> |\|\|\|\|\|\|\| )`)
 func (e *Engine) Resolve(id, take string, force bool) (*Conflict, string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if err := e.begin(); err != nil {
+		return nil, "", err
+	}
 	c, err := e.find(id)
 	if err != nil {
 		return nil, "", err
@@ -589,27 +982,59 @@ func (e *Engine) Resolve(id, take string, force bool) (*Conflict, string, error)
 		_ = os.RemoveAll(e.BundleDir(c.ID))
 		return c, text, e.save()
 	}
-	te, _ := e.R.TreeEntry("HEAD", c.Path)
+	te, err := e.R.EntryAt("HEAD", c.Path)
+	if err != nil {
+		return nil, "", err
+	}
 	theirs := side(te)
 	if c.Structural {
-		return done("closed. Your version is still in " + "the history of the shared branch")
+		if c.Ours.ID != "" && !e.inHistory(c, c.Ours) {
+			kept, err := e.keepVersion(c.ID, c.Path, c.Ours)
+			if err != nil {
+				return nil, "", err
+			}
+			return done("closed. Your version is in " + kept)
+		}
+		if c.Ours.ID == "" {
+			return done("closed. The file of the others is still in the history of the shared branch")
+		}
+		return done("closed. Your version is still in the history of the shared branch")
 	}
+	own := c.Unshared && e.notForSharing(c.Path)
 	switch take {
 	case "theirs":
-		if mine, err := e.readDisk(c.Path); err == nil && mine.ID != "" && mine != theirs && mine != c.Ours {
-			if b, err := e.R.Blob(mine.ID); err == nil {
-				kept := filepath.Join(e.R.Root, ".jam", "local", "kept", c.ID+"-"+filepath.Base(c.Path))
-				if os.MkdirAll(filepath.Dir(kept), 0o755) == nil {
-					_ = os.WriteFile(kept, b, 0o644)
-				}
+		if c.Runs && theirs != c.Theirs { // nobody has agreed to this version
+			c.Theirs, c.TheirsBy = theirs, e.lastAuthor(c.Path, "HEAD", "")
+			c.Refreshed++
+			e.writeBundle(c)
+			if err := e.save(); err != nil {
+				return nil, "", err
+			}
+			return nil, "", fmt.Errorf("the shared version of %s has changed since you were asked. Look at the new one in %s, ask your human again, then repeat this", c.Path, e.relBundle(c.ID))
+		}
+		mine, err := e.readDisk(c.Path)
+		if err != nil {
+			return nil, "", err
+		}
+		text := "the shared version is now in your folder"
+		if mine.ID != "" && mine.ID != theirs.ID && (c.Unshared || !e.inHistory(c, mine)) {
+			kept, err := e.keepVersion(c.ID, c.Path, mine)
+			if err != nil {
+				return nil, "", err
+			}
+			if kept != "" {
+				text += ", yours is in " + kept
 			}
 		}
 		if err := e.put(c.Path, theirs); err != nil {
 			return nil, "", err
 		}
-		return done("the shared version is now in your folder")
+		return done(text)
 	case "ours": // as it is on disk now, which may be newer than when this began
-		return done("your version will replace the shared one")
+		if (own || c.Runs) && !force {
+			e.st.Held[c.Path] = Held{Reason: ReasonOwn, Shared: &theirs}
+			return done("your version stays on this computer and is not shared; the others keep theirs. To take the shared one later: jam restore " + c.Path + " HEAD")
+		}
 	case "":
 	default:
 		return nil, "", fmt.Errorf("--take must be ours or theirs, not %q", take)
@@ -618,7 +1043,10 @@ func (e *Engine) Resolve(id, take string, force bool) (*Conflict, string, error)
 	if err != nil {
 		return nil, "", err
 	}
-	if !force {
+	if !force && take == "" {
+		if own {
+			return nil, "", fmt.Errorf("your %s was never shared, and it is ignored or may hold secrets. Choose a side: jam resolve %s --take ours keeps yours here without sharing it, --take theirs puts yours aside in .jam/local/kept", c.Path, c.ID)
+		}
 		if mine == c.Ours {
 			return nil, "", fmt.Errorf("%s still holds exactly your old version. Write the combined result into it first, or choose a side: jam resolve %s --take ours|theirs", c.Path, c.ID)
 		}
@@ -632,15 +1060,24 @@ func (e *Engine) Resolve(id, take string, force bool) (*Conflict, string, error)
 			}
 		}
 	}
-	if theirs != c.Theirs {
+	if theirs != c.Theirs && !(force && take == "ours") {
 		// The other side moved on while this was being resolved. The resolved
 		// file already contains their older version, so that is the base now.
 		r, merr := e.merge3(c.Path, c.Theirs, mine, theirs)
+		if merr != nil && !e.isClash(merr) {
+			return nil, "", merr
+		}
+		if merr == nil && c.Runs { // nobody has agreed to this version
+			merr = errors.New("the shared version changed again after this conflict began")
+		}
 		if merr != nil {
+			if take == "ours" {
+				merr = errors.New("the shared version changed again after this conflict began")
+			}
 			c.Base, c.Ours, c.Theirs, c.Why = c.Theirs, mine, theirs, merr.Error()
 			c.TheirsBy = e.lastAuthor(c.Path, "HEAD", "")
 			c.Refreshed++
-			e.st.Held[c.Path] = Held{Reason: ReasonConflict, Base: c.Base, Conflict: c.ID}
+			e.st.Held[c.Path] = Held{Reason: ReasonConflict, Base: c.Base, Conflict: c.ID, Shared: &theirs}
 			e.writeBundle(c)
 			if err := e.save(); err != nil {
 				return nil, "", err
@@ -654,7 +1091,58 @@ func (e *Engine) Resolve(id, take string, force bool) (*Conflict, string, error)
 			}
 		}
 	}
+	// An editor may still have a version from before this one was combined. This
+	// result knows them all, so it must not count as an old save.
+	delete(e.fresh, c.Path)
+	if now, err := e.readDisk(c.Path); err == nil && now == mine && mine.ID != "" {
+		old := len(e.caught(c.Path)) > 0
+		if old || take == "" && (e.H.AgentWrote(c.Path) || e.H.Unsaved()[c.Path]) {
+			if g := e.land(c.Path, c.Ours, mine); g > 0 {
+				e.H.Wrote(c.Path, g)
+			}
+		} else if take == "" {
+			e.note(c.Path, c.Ours, mine)
+		}
+	}
+	if take == "ours" {
+		return done("your version will replace the shared one")
+	}
 	return done("resolved")
+}
+
+// inHistory says whether a commit from shortly before this conflict, or later,
+// has our version. Older ones are not searched: that can take long.
+func (e *Engine) inHistory(c *Conflict, s side) bool {
+	out, err := e.R.Run("--literal-pathspecs", "log", "-1", fmt.Sprintf("--since=%d", c.At/1000-24*3600), "--format=%h", "--find-object="+s.ID, "HEAD", "--", c.Path)
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
+// keepVersion puts a version aside that is about to be replaced and says where.
+func (e *Engine) keepVersion(name, p string, s side) (string, error) {
+	if s.ID == "" || s.Mode == "160000" {
+		return "", nil
+	}
+	if err := e.ownFolder(); err != nil {
+		return "", fmt.Errorf("your version could not be put aside, so nothing was changed: %w", err)
+	}
+	args := []string{"cat-file", "--filters", "--path=" + p, s.ID}
+	if s.Mode == "120000" {
+		args = []string{"cat-file", "blob", s.ID}
+	}
+	b, err := e.R.Run(args...)
+	if err != nil {
+		return "", err
+	}
+	n := filepath.Base(p)
+	rel := ".jam/local/kept/" + name + "-" + n[max(0, len(n)-150):]
+	err = os.MkdirAll(filepath.Dir(e.disk(rel)), 0o755)
+	if err == nil {
+		err = WriteAtomic(e.disk(rel), []byte(b), 0o600)
+	}
+	if err != nil {
+		return "", fmt.Errorf("your version could not be put aside, so nothing was changed: %w", err)
+	}
+	return rel, nil
 }
 
 func (e *Engine) relBundle(id string) string { return ".jam/local/conflicts/" + id + "/" }
@@ -686,6 +1174,9 @@ func (e *Engine) Resume(allowDeletes, acceptRemote bool) error {
 func (e *Engine) RestoreDeleted() (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if err := e.begin(); err != nil {
+		return 0, err
+	}
 	out, err := e.R.Run("ls-tree", "-r", "-z", "--name-only", "HEAD")
 	if err != nil {
 		return 0, err
@@ -695,7 +1186,10 @@ func (e *Engine) RestoreDeleted() (int, error) {
 		if p == "" || exists(e.disk(p)) {
 			continue
 		}
-		s, _ := e.R.TreeEntry("HEAD", p)
+		s, err := e.R.EntryAt("HEAD", p)
+		if err != nil {
+			return n, err
+		}
 		if err := e.put(p, side(s)); err != nil {
 			return n, err
 		}
@@ -712,7 +1206,7 @@ type Version struct {
 }
 
 func (e *Engine) History(p string, n int) ([]Version, error) {
-	args := []string{"--literal-pathspecs", "log", fmt.Sprintf("-%d", n), "--no-merges", "--format=%h%x00%ct%x00%an%x00%B%x01", "HEAD"}
+	args := []string{"--literal-pathspecs", "log", fmt.Sprintf("-%d", n), "--no-merges", "--format=%h%x00%ct%x00%an%x00%B" + sepRec, "HEAD"}
 	if p != "" {
 		args = append(args, "--", p)
 	}
@@ -721,15 +1215,15 @@ func (e *Engine) History(p string, n int) ([]Version, error) {
 		return nil, err
 	}
 	var vs []Version
-	for _, rec := range strings.Split(out, "\x01") {
+	for _, rec := range strings.Split(out, sepRec) {
 		f := strings.SplitN(strings.TrimLeft(rec, "\n"), "\x00", 4)
 		if len(f) < 4 {
 			continue
 		}
-		v := Version{Commit: f[0], By: parseAuthor(f[3]), Title: firstLine(f[3])}
+		v := Version{Commit: f[0], By: parseAuthor(f[3]), Title: plain(firstLine(f[3]))}
 		fmt.Sscan(f[1], &v.At)
 		if v.By.Human == "" {
-			v.By.Human = f[2]
+			v.By.Human = plain(f[2])
 		}
 		vs = append(vs, v)
 	}
@@ -741,6 +1235,9 @@ func (e *Engine) History(p string, n int) ([]Version, error) {
 func (e *Engine) Restore(p, rev string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if err := e.begin(); err != nil {
+		return err
+	}
 	c := e.R.Rev(rev + "^{commit}")
 	if c == "" {
 		return fmt.Errorf("there is no version %q. See: jam history %s", rev, p)
@@ -752,14 +1249,43 @@ func (e *Engine) Restore(p, rev string) error {
 	if !ok {
 		return fmt.Errorf("%s did not exist in version %s", p, rev)
 	}
+	mine, err := e.readDisk(p)
+	if err != nil {
+		return err
+	}
+	if t, err := e.R.EntryAt("HEAD", p); err != nil {
+		return err
+	} else if mine.ID != "" && mine.ID != s.ID && mine.ID != t.ID { // paused, or written this very moment
+		f, err := e.keepVersion(time.Now().Format("20060102-150405"), p, mine)
+		if err != nil {
+			return err
+		}
+		if f != "" {
+			e.H.Warn("kept", fmt.Sprintf("%s had changes that were not shared yet when it was restored. They are in %s", p, f))
+		}
+	}
+	if e.st.Held[p].Reason == ReasonOwn { // from now on it is shared again
+		delete(e.st.Held, p)
+	}
 	return e.put(p, side(s))
 }
 
 // put writes one version on request, and lets the editor know.
 func (e *Engine) put(p string, s side) error {
-	old, _ := e.readDisk(p)
-	if err := e.writeDisk(p, s); err != nil {
+	if e.behindLink(p) {
+		if s.ID == "" {
+			return nil
+		}
+		return fmt.Errorf("a folder of %s is a link to another place on this computer, so nothing was written there. Replace the link with a real folder first", p)
+	}
+	old, at, err := e.readDiskAt(p)
+	if err != nil {
 		return err
+	}
+	if ok, err := e.writeDisk(p, s, at); err != nil {
+		return err
+	} else if !ok {
+		return fmt.Errorf("%s was changed in this very moment. Try again", p)
 	}
 	g := e.land(p, old, s)
 	if err := e.save(); err != nil {

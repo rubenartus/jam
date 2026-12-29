@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"sort"
@@ -36,8 +38,23 @@ func client(r *gitx.Repo) (*Client, bool) {
 	if !ok {
 		return nil, false
 	}
+	if f, err := os.Open(filepath.Join(r.JamDir, "lock")); err == nil {
+		off := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) == nil
+		f.Close()
+		if off {
+			return nil, false // it crashed; another program may have its port now
+		}
+	}
 	c := &Client{run: x, r: r, hc: &http.Client{}}
-	b, err := c.post("/api/run", Req{Cmd: "ping"}, 3*time.Second)
+	if x.Proof {
+		q := randomID(16)
+		stranger := &Client{run: Running{Port: x.Port}, r: r, hc: c.hc}
+		b, err := stranger.post("/api/proof", q, 3*time.Second)
+		var a string
+		ok := err == nil && json.Unmarshal(b, &a) == nil && hmac.Equal([]byte(a), []byte(prove(x.Token, strconv.Quote(q))))
+		return c, ok
+	}
+	b, err := c.post("/api/run", Req{Cmd: "ping"}, 3*time.Second) // before 0.8.0
 	if err != nil {
 		return nil, false
 	}
@@ -77,9 +94,12 @@ func (c *Client) postCtx(ctx context.Context, p string, v any, timeout time.Dura
 	return out, nil
 }
 
-func (c *Client) call(q Req) (Res, error) {
+func (c *Client) call(q Req) (Res, error) { return c.callIn(q, 0) }
+
+// callIn gives up after a while; 0 waits for as long as it takes.
+func (c *Client) callIn(q Req, d time.Duration) (Res, error) {
 	var r Res
-	b, err := c.post("/api/run", q, 0)
+	b, err := c.post("/api/run", q, d)
 	if err != nil {
 		return r, errors.New("the background process went away. Start it again with: jam start")
 	}
@@ -100,17 +120,17 @@ func (c *Client) print(q Req) (int, error) {
 	}
 	if q.Flags["json"] != "" {
 		b, _ := json.MarshalIndent(map[string]any{"ok": res.OK, "text": res.Text, "data": res.Data}, "", "  ")
-		fmt.Println(string(b))
+		fmt.Println(safeJSON(b))
 	} else {
 		w := os.Stdout
 		if !res.OK {
 			w = os.Stderr
 		}
 		if res.Text != "" {
-			fmt.Fprintln(w, res.Text)
+			fmt.Fprintln(w, safe(res.Text))
 		}
 		if res.News != "" {
-			fmt.Fprintln(os.Stdout, "\n"+res.News)
+			fmt.Fprintln(os.Stdout, "\n"+safe(res.News))
 		}
 	}
 	return res.Code, nil
@@ -183,7 +203,9 @@ func parseArgs(cmd string, in []string) ([]string, map[string]string, error) {
 			args = append(args, in[i+1:]...)
 			break
 		}
-		if len(a) < 2 || a[0] != '-' || strings.Contains(a, " ") {
+		// A text may start with a dash, but --options="Big jump|Small" is none.
+		head, _, given := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+		if len(a) < 2 || a[0] != '-' || strings.Contains(a, " ") && !(given && sp[head]) {
 			args = append(args, a)
 			continue
 		}
@@ -338,12 +360,19 @@ var asked *bool
 
 func terminal(f *os.File) bool {
 	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0 && fi.Name() != "null"
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	null, err := os.Stat(os.DevNull) // the name does not tell: stdin is called "stdin"
+	return err != nil || !os.SameFile(fi, null)
 }
 
 // Main runs one command and returns the exit code: 0 fine, 1 failed,
 // 2 used wrongly, 4 nothing arrived in time or offline.
 func Main(argv []string) int {
+	if len(argv) == 0 || argv[0] != "run" { // that one hands everything on to the program it starts
+		ownFiles(len(argv) > 0 && (argv[0] == "daemon" || argv[0] == "hook"))
+	}
 	looks = rich(map[string]string{})
 	complain := func(err error) {
 		if errors.Is(err, errCancelled) {
@@ -351,8 +380,11 @@ func Main(argv []string) int {
 		} else if looks {
 			_, _ = lipgloss.Fprintln(os.Stderr, "\n"+hang(cross(lit(plainLines(err.Error()))), 92)+"\n")
 		} else {
-			fmt.Fprintln(os.Stderr, "jam: "+err.Error())
+			fmt.Fprintln(os.Stderr, "jam: "+safe(err.Error()))
 		}
+	}
+	if len(argv) == 0 || argv[0] != "run" { // that one hands PATH on as it is
+		absolutePath()
 	}
 	argv, err := shorthand(argv, os.Stdin, os.Stdout)
 	if err != nil {
@@ -373,7 +405,7 @@ func Main(argv []string) int {
 	case "run": // everything after it belongs to the other program
 		code, err := runMain(argv[1:])
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "jam: "+err.Error())
+			fmt.Fprintln(os.Stderr, "jam: "+safe(err.Error()))
 		}
 		return code
 	}
@@ -396,11 +428,28 @@ func Main(argv []string) int {
 	return 1
 }
 
+// absolutePath takes "." and empty entries out of PATH. With them, a file that
+// a teammate called "ssh" would be started instead of the real program.
+func absolutePath() {
+	var l []string
+	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
+		if filepath.IsAbs(d) {
+			l = append(l, d)
+		}
+	}
+	if len(l) > 0 {
+		_ = os.Setenv("PATH", strings.Join(l, string(filepath.ListSeparator)))
+	}
+}
+
 func openHere() (*gitx.Repo, error) {
 	r, err := gitx.Open(".")
 	if err != nil {
 		if strings.Contains(err.Error(), "dubious ownership") {
 			return nil, err
+		}
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, gitx.CheckVersion()
 		}
 		return nil, errNotSetUp
 	}
@@ -464,7 +513,7 @@ func dispatch(cmd string, args []string, flags map[string]string) (int, error) {
 		if len(ls) > 60 {
 			ls = ls[len(ls)-60:]
 		}
-		fmt.Println(strings.Join(ls, "\n"))
+		fmt.Println(safe(strings.Join(ls, "\n")))
 		return 0, nil
 	case "doctor":
 		return doctor(r)
@@ -479,7 +528,7 @@ func dispatch(cmd string, args []string, flags map[string]string) (int, error) {
 		if err := cfg.save(r); err != nil {
 			return 1, err
 		}
-		if _, ok := client(r); !ok {
+		if !alive(r) {
 			printLine("jam was not running.")
 			return 0, nil
 		}
@@ -554,7 +603,7 @@ func note(t string) {
 		put(hang(sAmber.Render("!")+" "+lit(t), min(w, 96)))
 		return
 	}
-	fmt.Println("note " + t)
+	fmt.Println("note " + safe(t))
 }
 
 // plainLines keeps the lines of a text, but nothing a terminal would obey.
@@ -590,6 +639,9 @@ func ensure(r *gitx.Repo, cfg Config) (*Client, error) {
 		}
 		if err := stopDaemon(r); err != nil { // jam was updated
 			return nil, err
+		}
+		if c, ok := client(r); ok { // and somebody else noticed it too
+			return c, nil
 		}
 	} else if !cfg.Auto {
 		return nil, errors.New("jam is stopped here. Start it with: jam start")
@@ -663,32 +715,36 @@ func setup(r *gitx.Repo, args []string, remove bool) (int, error) {
 	}
 	for _, a := range args {
 		var err error
+		switch {
+		case remove && (a == "godot" || a == "mcp"):
+			hint := "Take the entry \"jam\" out of the settings where you put it."
+			if a == "godot" {
+				hint = "The plugin belongs to the whole project. To take it out: every person runs jam set godot off, then one disables it in Godot under Project Settings > Plugins and deletes addons/jam."
+			}
+			return 2, exitErr{2, "jam cannot remove this by itself. " + hint}
+		case remove && containsStr([]string{"claude", "codex", "opencode", "gemini", "cursor", "agents-md"}, a):
+			if err := disconnect(r, a); err != nil {
+				return 1, err
+			}
+			printLine(a + ": disconnected")
+			continue
+		}
 		switch a {
 		case "claude", "codex":
-			if remove {
-				if a == "claude" {
-					if err = forbidClaude(r); err != nil {
-						return 1, err
-					}
-				}
-				if err = mergeHooks(hookFile(r, a), a, "", true); err == nil && a == "codex" {
-					err = setupCodexMCP(r, true)
-				}
-			} else {
-				err = setupAgent(r, a)
-			}
+			err = setupAgent(r, a)
 		case "opencode":
-			err = setupOpenCode(r, remove)
+			err = setupOpenCode(r, false)
 		case "gemini", "cursor":
-			err = setupMCP(r, a, remove)
+			err = setupMCP(r, a, false)
 		case "mcp":
 			b, _ := json.MarshalIndent(map[string]any{"mcpServers": map[string]any{"jam": mcpEntry(r)}}, "", "  ")
 			fmt.Printf("Add this to your agent program's MCP settings (some call the outer key \"servers\" or \"mcp\"):\n\n%s\n\nStart terminal programs with \"jam run PROGRAM\" if you want them to be woken up while idle.\n", b)
 			continue
 		case "agents-md":
-			err = setupAgentsMD(r)
+			err = setupAgentsMD(r, false)
 		case "godot":
-			if m := ensureGodot(r.Root); m == "" {
+			var m string
+			if m, err = installGodot(r.Root, true); m == "" && err == nil {
 				fmt.Println("The Godot plugin is up to date (or there is no project.godot here).")
 				continue
 			}
@@ -698,11 +754,7 @@ func setup(r *gitx.Repo, args []string, remove bool) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		if remove {
-			printLine(a + ": disconnected")
-		} else {
-			printLine(a + ": ready. Restart sessions that are already open.")
-		}
+		printLine(a + ": ready. Restart sessions that are already open.")
 	}
 	return 0, nil
 }
@@ -714,7 +766,7 @@ func printed(t string, err error) (int, error) {
 	if looks {
 		told(t)
 	} else {
-		fmt.Println(t)
+		fmt.Println(safe(t))
 	}
 	return 0, nil
 }
@@ -807,6 +859,9 @@ func finish(r *gitx.Repo, cfg Config, f map[string]string) (string, error) {
 // It returns no id if that branch already has this state.
 func result(r *gitx.Repo, cfg Config, f map[string]string) (string, string, error) {
 	onto := orStr(f["onto"], mainBranch(r, cfg.Remote))
+	if !validBranch(onto) {
+		return "", onto, exitErr{2, fmt.Sprintf("%q cannot be the name of a branch", onto)}
+	}
 	if onto == cfg.Branch {
 		return "", onto, exitErr{2, fmt.Sprintf("the jam itself is on %s, so a clean commit needs another branch, for example: --onto stable", onto)}
 	}
@@ -828,6 +883,7 @@ func result(r *gitx.Repo, cfg Config, f map[string]string) (string, string, erro
 	}
 	if f["without-jam"] != "" {
 		idx := filepath.Join(r.JamDir, "index.finish")
+		_ = os.Remove(idx + ".lock") // left by one that was killed
 		defer os.Remove(idx)
 		o := gitx.Opt{Env: []string{"GIT_INDEX_FILE=" + idx}}
 		if _, err := r.RunOpt(o, "read-tree", tree); err != nil {
@@ -849,7 +905,11 @@ func result(r *gitx.Repo, cfg Config, f map[string]string) (string, string, erro
 		if cfg.Remote != "" {
 			_, _ = r.RunOpt(gitx.Opt{Network: true, Timeout: 2 * time.Minute}, "fetch", "--quiet", cfg.Remote)
 		}
-		parent, up := r.Rev(ref), ""
+		was, err := r.Find(ref)
+		if err != nil {
+			return "", onto, err
+		}
+		parent, up := was, ""
 		if cfg.Remote != "" {
 			up = r.Rev(upRef)
 		}
@@ -874,7 +934,7 @@ func result(r *gitx.Repo, cfg Config, f map[string]string) (string, string, erro
 		}
 		id = strings.TrimSpace(id)
 		if f["push"] != "" { // first, so that a failure leaves nothing half done here
-			if _, err := r.RunOpt(gitx.Opt{Network: true, Timeout: 10 * time.Minute}, "push", "--quiet", cfg.Remote, id+":"+ref); err != nil {
+			if _, err := r.RunOpt(gitx.Opt{Network: true, Hooks: true, Timeout: 10 * time.Minute}, "push", "--quiet", cfg.Remote, id+":"+ref); err != nil {
 				_, _ = r.RunOpt(gitx.Opt{Network: true, Timeout: 2 * time.Minute}, "fetch", "--quiet", cfg.Remote)
 				if try < 4 && r.Rev(upRef) != up {
 					continue // somebody else was faster: go on top of theirs
@@ -882,7 +942,10 @@ func result(r *gitx.Repo, cfg Config, f map[string]string) (string, string, erro
 				return "", onto, fmt.Errorf("could not push to %s, so nothing was saved there: %w", onto, err)
 			}
 		}
-		if _, err := r.Run("update-ref", "-m", "jam", ref, id); err != nil {
+		if was == "" {
+			was = strings.Repeat("0", len(id))
+		}
+		if _, err := r.Run("update-ref", "-m", "jam", ref, id, was); err != nil { // only if it is what we built on
 			return "", onto, err
 		}
 		return id, onto, nil
@@ -911,7 +974,7 @@ func doctor(r *gitx.Repo) (int, error) {
 			put(hang(t, min(w, 96)))
 			return
 		}
-		fmt.Println(m + t)
+		fmt.Println(m + safe(t))
 	}
 	v, _ := gitx.Exec("", gitx.Opt{}, "version")
 	if err := gitx.CheckVersion(); err != nil {
@@ -986,9 +1049,13 @@ func doctor(r *gitx.Repo) (int, error) {
 	if !any && !present("claude") && !present("codex") && !present("opencode") {
 		line(true, "no Claude Code, Codex or OpenCode here; for other agents: jam setup agents-md")
 	}
-	if g := findGodot(r.Root); g != "-" {
+	for _, g := range findGodots(r.Root) {
 		b, _ := os.ReadFile(filepath.Join(r.Root, g, "project.godot"))
-		line(strings.Contains(string(b), pluginRes), "Godot plugin is enabled in %s", filepath.Join(g, "project.godot"))
+		if why := noPlugin(r.Root, g, false); why != "" {
+			line(false, "Godot plugin: %s", why)
+		} else {
+			line(pluginOn(string(b)), "Godot plugin is enabled in %s", filepath.Join(g, "project.godot"))
+		}
 	}
 	if bad > 0 {
 		if looks {
@@ -1008,7 +1075,14 @@ func doctor(r *gitx.Repo) (int, error) {
 
 // hookMain is called by agent programs. Whatever goes wrong, it must never
 // get in the agent's way: silence and exit code 0 mean "carry on".
-func hookMain(a []string) int {
+func hookMain(a []string) (code int) {
+	// Agent programs take exit code 2 for "stop this", and that is what Go
+	// ends with after an internal error.
+	defer func() {
+		if recover() != nil {
+			code = 0
+		}
+	}()
 	if len(a) < 2 || a[0] != "claude" && a[0] != "codex" && a[0] != "opencode" {
 		return 0
 	}
@@ -1022,8 +1096,15 @@ func hookMain(a []string) int {
 		Session string `json:"session_id"`
 		Cwd     string `json:"cwd"`
 	}
-	if json.Unmarshal(in, &h) != nil || h.Session == "" {
+	if !lenient(in, &h) || h.Session == "" {
 		return 0
+	}
+	if what != "wake" { // whatever is wrong with jam or git: never hold up an agent
+		most := 9 * time.Second
+		if h.Event == "SessionStart" {
+			most = 19 * time.Second
+		}
+		time.AfterFunc(most, func() { os.Exit(0) })
 	}
 	dir := os.Getenv("CLAUDE_PROJECT_DIR")
 	if dir == "" || kind != "claude" {
@@ -1045,11 +1126,25 @@ func hookMain(a []string) int {
 		}
 		return wakeMain(r, kind+":"+h.Session)
 	}
-	c, ok := client(r)
-	if !ok || older(c.run.Version, Version) {
-		if !cfg.Auto || h.Event != "SessionStart" && h.Event != "UserPromptSubmit" {
-			return 0
+	begin := h.Event == "SessionStart" || h.Event == "UserPromptSubmit"
+	// If jam hangs, one tool call may wait for it now and then, not each one.
+	stuck, asked := filepath.Join(r.JamDir, "stuck"), time.Now()
+	if fi, err := os.Stat(stuck); err == nil && !begin && time.Since(fi.ModTime()).Abs() < 30*time.Second {
+		return 0
+	}
+	gaveUp := func() {
+		if time.Since(asked) > 2500*time.Millisecond {
+			_ = os.WriteFile(stuck, nil, 0o600)
 		}
+	}
+	c, ok := client(r)
+	if !ok && (!cfg.Auto || !begin) {
+		gaveUp()
+		if cfg.Auto && h.Event != "SessionEnd" {
+			relaunch(r)
+		}
+		return 0
+	} else if !ok || begin && cfg.Auto && older(c.run.Version, Version) {
 		if c, err = ensure(r, cfg); err != nil {
 			return 0
 		}
@@ -1060,8 +1155,14 @@ func hookMain(a []string) int {
 			q.Waker = &hub.Waker{Bin: p, Path: os.Getenv("PATH"), Home: os.Getenv("CODEX_HOME")}
 		}
 	}
-	b, err := c.post("/api/hook", q, 8*time.Second)
+	most := 4 * time.Second
+	if begin {
+		most = 8 * time.Second
+	}
+	q.Until = time.Now().Add(most - 200*time.Millisecond).UnixMilli()
+	b, err := c.post("/api/hook", q, most)
 	if err != nil {
+		gaveUp()
 		return 0
 	}
 	var res HookRes
@@ -1071,7 +1172,8 @@ func hookMain(a []string) int {
 	if h.Event == "SessionStart" && res.Agent != "" {
 		if f := os.Getenv("CLAUDE_ENV_FILE"); f != "" {
 			if o, err := os.OpenFile(f, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
-				fmt.Fprintf(o, "export JAM_AGENT=%s\n", shellQuote(res.Agent))
+				// Not the name: that can change, or go to another agent.
+				fmt.Fprintf(o, "export JAM_AGENT=%s\n", shellQuote(kind+":"+h.Session))
 				_ = o.Close()
 			}
 		}
@@ -1080,6 +1182,14 @@ func hookMain(a []string) int {
 		fmt.Println(res.Out)
 	}
 	return 0
+}
+
+// lenient reads JSON. A field of an unexpected type is left out and does not
+// spoil the rest.
+func lenient(b []byte, v any) bool {
+	err := json.Unmarshal(b, v)
+	var t *json.UnmarshalTypeError
+	return err == nil || errors.As(err, &t)
 }
 
 // wakeMain waits in the background while the agent is idle. Exit code 2 wakes
@@ -1093,13 +1203,16 @@ func wakeMain(r *gitx.Repo, key string) int {
 		err error
 	}
 	missing := 0
+	began := time.Now().UnixMilli()
 	for {
 		c, ok := client(r)
 		if !ok {
 			// jam may be restarting; after a while it is simply off.
-			if missing++; missing > 60 {
-				if cfg, err := loadConfig(r); err != nil || !cfg.Auto {
+			if missing++; missing%10 == 0 {
+				if cfg, err := loadConfig(r); err != nil || !cfg.Auto && missing > 60 {
 					return 0 // stopped on purpose
+				} else if cfg.Auto {
+					relaunch(r) // it crashed, and nobody else may notice for hours
 				}
 			}
 			time.Sleep(min(time.Duration(1+missing/20)*500*time.Millisecond, 5*time.Second))
@@ -1111,7 +1224,7 @@ func wakeMain(r *gitx.Repo, key string) int {
 		missing = 0
 		got := make(chan ans, 1)
 		go func() {
-			b, err := c.post("/api/wait", map[string]string{"key": key}, 0)
+			b, err := c.post("/api/wait", map[string]any{"key": key, "began": began}, 0)
 			got <- ans{b, err}
 		}()
 		t := time.NewTicker(2 * time.Second)

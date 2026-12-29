@@ -1,21 +1,30 @@
 package app
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"jam/internal/engine"
+	"jam/internal/gitx"
 	"jam/internal/hub"
 	"jam/internal/widget"
 )
@@ -40,6 +49,45 @@ type Res struct {
 	Code int    `json:"code,omitempty"`
 }
 
+const (
+	maxConns   = 128
+	maxStreams = 48
+)
+
+var slow = 15 * time.Second
+
+// fewConns turns callers away when too many are connected. Without a limit
+// they could use up all file handles, and then nothing syncs any more.
+type fewConns struct {
+	net.Listener
+	n *atomic.Int64
+}
+
+type counted struct {
+	net.Conn
+	once sync.Once
+	n    *atomic.Int64
+}
+
+func (c *counted) Close() error {
+	c.once.Do(func() { c.n.Add(-1) })
+	return c.Conn.Close()
+}
+
+func (l fewConns) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if l.n.Add(1) <= maxConns {
+			return &counted{Conn: c, n: l.n}, nil
+		}
+		l.n.Add(-1)
+		_ = c.Close()
+	}
+}
+
 func (d *Daemon) routes() http.Handler {
 	mux := http.NewServeMux()
 	api := func(p string, f func(w http.ResponseWriter, r *http.Request)) {
@@ -48,10 +96,25 @@ func (d *Daemon) routes() http.Handler {
 				http.Error(w, "wrong token", http.StatusForbidden)
 				return
 			}
-			r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
+			b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
+			if err != nil {
+				http.Error(w, "bad request", 400)
+				return
+			}
+			_ = http.NewResponseController(w).SetReadDeadline(time.Time{}) // the answer may take long: wait
+			r.Body = io.NopCloser(bytes.NewReader(b))
 			f(w, r)
 		})
 	}
+	// No token here: the caller does not trust us yet.
+	mux.HandleFunc("POST /api/proof", func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256))
+		if err != nil {
+			http.Error(w, "bad request", 400)
+			return
+		}
+		writeJSON(w, prove(d.run.Token, string(b)))
+	})
 	api("/api/run", func(w http.ResponseWriter, r *http.Request) {
 		var q Req
 		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
@@ -69,7 +132,11 @@ func (d *Daemon) routes() http.Handler {
 		writeJSON(w, d.hook(q))
 	})
 	api("/api/wait", func(w http.ResponseWriter, r *http.Request) {
-		var q struct{ Key string }
+		var q struct {
+			Key   string
+			Asked bool  // the agent itself wants to wait
+			Began int64 // when a hook began to wait, ms
+		}
 		_ = json.NewDecoder(r.Body).Decode(&q)
 		stop := make(chan struct{})
 		go func() {
@@ -79,8 +146,17 @@ func (d *Daemon) routes() http.Handler {
 			}
 			close(stop)
 		}()
-		n, why := d.hub.Wait(q.Key, stop)
-		if why == "timeout" && r.Context().Err() != nil {
+		if q.Began > 0 && d.hub.SpokenTo(q.Key, q.Began) {
+			writeJSON(w, Res{OK: true, Data: "replaced"}) // jam was restarted meanwhile
+			return
+		}
+		wait := d.hub.Wait
+		if q.Asked {
+			wait = d.hub.WaitFor
+		}
+		n, why := wait(q.Key, stop)
+		if r.Context().Err() != nil {
+			d.hub.GiveBack(q.Key, n) // it hung up just now
 			d.hub.Gone(q.Key)
 		}
 		t := ""
@@ -92,6 +168,8 @@ func (d *Daemon) routes() http.Handler {
 	api("/api/editor", func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
 			hub.Editor
+			Root  string           `json:"root"`
+			Run   []string         `json:"running"`
 			Since int64            `json:"since"`
 			Acks  map[string]int64 `json:"acks"`
 		}
@@ -99,22 +177,32 @@ func (d *Daemon) routes() http.Handler {
 			http.Error(w, "bad request", 400)
 			return
 		}
-		writeJSON(w, d.editor(q.Editor, q.Since, q.Acks))
+		writeJSON(w, d.editor(q.Editor, q.Root, q.Run, q.Since, q.Acks))
 	})
 	// Everything below is read-only.
+	own := func(f http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if s := r.Header.Get("Sec-Fetch-Site"); s != "" && s != "same-origin" && s != "none" {
+				http.Error(w, "only for the dashboard", http.StatusForbidden)
+				return
+			}
+			f(w, r)
+		}
+	}
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		b, _ := assets.ReadFile("assets/dashboard.html")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src "+scriptHash(b)+"; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		_, _ = w.Write(b)
 	})
-	mux.HandleFunc("GET /style.css", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /style.css", own(func(w http.ResponseWriter, r *http.Request) {
 		css, _ := widget.Style(d.repo.Root)
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 		_, _ = io.WriteString(w, css)
-	})
-	mux.HandleFunc("GET /view.json", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, d.view()) })
-	mux.HandleFunc("GET /events", d.events)
+	}))
+	mux.HandleFunc("GET /view.json", own(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, d.view()) }))
+	mux.HandleFunc("GET /events", own(d.events))
 	mux.HandleFunc("GET /w/{scope}/{file}", d.widgetDoc)
 	mux.HandleFunc("GET /files/{path...}", d.projectImage)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -132,8 +220,39 @@ func (d *Daemon) routes() http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-site")
+		// Nobody may keep a connection busy by sending or reading slowly.
+		c := http.NewResponseController(w)
+		_ = c.SetReadDeadline(time.Now().Add(slow))
+		if r.Method == http.MethodPost {
+			_ = c.SetWriteDeadline(time.Time{})
+		} else {
+			_ = c.SetWriteDeadline(time.Now().Add(2 * slow))
+			if r.ContentLength != 0 {
+				w.Header().Set("Connection", "close")
+				http.Error(w, "bad request", 400)
+				return
+			}
+			_ = c.SetReadDeadline(time.Time{})
+		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// scriptHash allows the page's own script and nothing that might get into it.
+func scriptHash(page []byte) string {
+	_, s, _ := bytes.Cut(page, []byte("<script>"))
+	s, _, _ = bytes.Cut(s, []byte("</script>"))
+	h := sha256.Sum256(s)
+	return "'sha256-" + base64.StdEncoding.EncodeToString(h[:]) + "'"
+}
+
+// prove answers a random question in a way that only a holder of the token
+// can. After a crash another program may listen on the old port; without this
+// it would get the token and what agents write, and could answer in our name.
+func prove(token, question string) string {
+	h := hmac.New(sha256.New, []byte(token))
+	h.Write([]byte("jam proof\n" + question))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -169,19 +288,37 @@ type FullView struct {
 	History  []engine.Entry  `json:"history"`
 }
 
+// address is where the project is shared, as shown to people. Asking git for
+// it at every look would cost more than all the rest.
+func (d *Daemon) address() string {
+	d.addrMu.Lock()
+	defer d.addrMu.Unlock()
+	if d.cfg.Remote != "" && time.Since(d.addrAt) > 30*time.Second {
+		d.addr, d.addrAt = redact(d.repo.Config("remote."+d.cfg.Remote+".url")), time.Now()
+	}
+	return d.addr
+}
+
 func (d *Daemon) syncView() SyncView {
+	addr := d.address()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	s := SyncView{State: d.last.State, Text: d.last.Text, Ahead: d.ahead, Behind: d.behind, Files: d.files, Remote: d.cfg.Remote, Branch: d.cfg.Branch}
 	if d.cfg.Remote != "" {
-		s.Remote = redact(d.repo.Config("remote." + d.cfg.Remote + ".url"))
+		s.Remote = addr
 	}
 	if !d.lastOK.IsZero() {
 		s.LastOK = d.lastOK.UnixMilli()
 	}
 	for p, h := range d.state.Held {
 		if h.Reason == engine.ReasonUnsaved {
-			s.Waiting = append(s.Waiting, Wait{p, "waits until it is saved in Godot"})
+			why := "waits until it is saved or closed in Godot"
+			if h.For != "" {
+				why = "was removed by others, but stays until " + hub.CleanLine(h.For) + ", which uses it, is saved or closed in Godot"
+			}
+			s.Waiting = append(s.Waiting, Wait{p, why})
+		} else if h.Reason == engine.ReasonOwn {
+			s.Waiting = append(s.Waiting, Wait{p, "stays different on this computer, as decided here. To take the shared one: jam restore " + hub.CleanLine(p) + " HEAD"})
 		}
 	}
 	sort.Slice(s.Waiting, func(i, j int) bool { return s.Waiting[i].Path < s.Waiting[j].Path })
@@ -212,14 +349,7 @@ func first(s string) string {
 }
 
 // redact removes a password or token someone put into the git address.
-func redact(u string) string {
-	i := strings.Index(u, "://")
-	at := strings.LastIndexByte(u, '@')
-	if i < 0 || at < i || strings.Contains(u[i+3:at], "/") {
-		return u
-	}
-	return u[:i+3] + u[at+1:]
-}
+func redact(u string) string { return gitx.Redact(u) }
 
 func (d *Daemon) syncLine() string { return d.syncView().Line }
 
@@ -228,7 +358,7 @@ func (d *Daemon) view() FullView {
 	d.mu.Lock()
 	v.History = d.history
 	d.mu.Unlock()
-	v.Widgets, v.Settings = widget.Load(d.repo.Root, d.cfg.Human, time.Now())
+	v.Widgets, v.Settings = widget.Load(d.repo.Root, d.hub.Human(), time.Now())
 	return v
 }
 
@@ -238,6 +368,13 @@ func (d *Daemon) events(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no streaming", 500)
 		return
 	}
+	if d.streams.Add(1) > maxStreams {
+		d.streams.Add(-1)
+		http.Error(w, "too many dashboards are open", http.StatusServiceUnavailable)
+		return
+	}
+	defer d.streams.Add(-1)
+	c := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	beat := time.NewTicker(20 * time.Second)
 	defer beat.Stop()
@@ -247,6 +384,7 @@ func (d *Daemon) events(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		_ = c.SetWriteDeadline(time.Now().Add(2 * slow))
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
 			return
 		}
@@ -264,7 +402,7 @@ func (d *Daemon) events(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) widgetDoc(w http.ResponseWriter, r *http.Request) {
-	ws, st := widget.Load(d.repo.Root, d.cfg.Human, time.Now())
+	ws, st := widget.Load(d.repo.Root, d.hub.Human(), time.Now())
 	key := r.PathValue("scope") + "/" + r.PathValue("file")
 	for _, x := range ws {
 		if x.Key != key || x.Type != "html" || x.Broken {
@@ -273,7 +411,12 @@ func (d *Daemon) widgetDoc(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		// The widget was written by an agent, maybe someone else's. It runs in
 		// a sandbox without access to the dashboard, cookies or the network.
-		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; webrtc 'block'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: http://"+r.Host+"/files/; font-src data: http://"+r.Host+"/files/; media-src data:")
+		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; webrtc 'block'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: http://"+r.Host+"/files/; font-src data: http://"+r.Host+"/files/; media-src data:; frame-ancestors 'self'")
+		// That policy has gaps: a frame inside the widget gets WebRTC back, and
+		// rel=prerender loads any address. This newer header (Chrome 152) closes
+		// them, and also covers DNS lookups ahead of time.
+		w.Header().Set("Connection-Allowlist", `("http://`+r.Host+`/files/*")`)
+		w.Header().Set("X-DNS-Prefetch-Control", "off")
 		pre, _ := assets.ReadFile("assets/widget-head.html")
 		theme := st.Theme
 		if q := r.URL.Query().Get("theme"); q == "light" || q == "dark" {
@@ -314,13 +457,36 @@ func (d *Daemon) projectImage(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(b)
 }
 
+// inside returns the folder of an open Godot project, relative to the repository.
+func (d *Daemon) inside(p string) (string, bool) {
+	if p == "" {
+		return "", false
+	}
+	p, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", false
+	}
+	root, err := filepath.EvalSymlinks(d.repo.Root)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(root, p)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
 // editor receives what the Godot plugin sees.
-func (d *Daemon) editor(e hub.Editor, since int64, acks map[string]int64) any {
+func (d *Daemon) editor(e hub.Editor, root string, run []string, since int64, acks map[string]int64) any {
 	d.mu.Lock()
-	sub := d.godot
+	sub, behind := d.godot, d.state.Behind
 	d.mu.Unlock()
+	if s, ok := d.inside(root); ok { // there may be several Godot projects
+		sub = s
+	}
 	fix := func(p string) string {
-		p = strings.TrimPrefix(p, "res://")
+		p, _, _ = strings.Cut(strings.TrimPrefix(p, "res://"), "::") // a script inside a scene is saved with it
 		if p == "" || strings.Contains(p, "://") {
 			return ""
 		}
@@ -337,6 +503,20 @@ func (d *Daemon) editor(e hub.Editor, since int64, acks map[string]int64) any {
 		}
 	}
 	e.Unsaved = un
+	saved := map[string]string{}
+	for p, sum := range e.Saved {
+		if p = fix(p); p != "" {
+			saved[p] = sum
+		}
+	}
+	e.Saved = saved
+	var in []string
+	for _, p := range run {
+		if p = fix(p); p != "" {
+			in = append(in, p)
+		}
+	}
+	d.running.set(e.PID, in)
 	mine := map[string]int64{}
 	for p, g := range acks {
 		if p = fix(p); p != "" {
@@ -345,6 +525,15 @@ func (d *Daemon) editor(e hub.Editor, since int64, acks map[string]int64) any {
 	}
 	d.oldPlugin(e)
 	ch, gens, next := d.hub.SetEditor(e, since, mine)
+	if d.hub.LostTrack(since) {
+		// jam or the editor's connection was away. Name again what this editor
+		// has not taken in, or it would go on showing the old version.
+		for p, l := range behind {
+			if s := l[len(l)-1]; !contains(ch, p) && d.hub.EditorHolds(p, s.Gen, s.At) {
+				ch, gens[p] = append(ch, p), s.Gen
+			}
+		}
+	}
 	out := []string{}
 	num := map[string]int64{}
 	for _, p := range ch {
@@ -538,7 +727,12 @@ func (d *Daemon) do(q Req, key string, gone <-chan struct{}) (string, any, error
 			}
 			close(stop)
 		}()
-		n, why := d.hub.Wait(key, stop)
+		n, why := d.hub.WaitFor(key, stop)
+		select {
+		case <-gone:
+			d.hub.GiveBack(key, n)
+		default:
+		}
 		if len(n) > 0 {
 			return newsHead + d.hub.Render(key, n), n, nil
 		}
@@ -631,14 +825,21 @@ func (d *Daemon) do(q Req, key string, gone <-chan struct{}) (string, any, error
 				id = p
 			}
 		}
+		if f["take"] == "" && f["force"] == "" {
+			for _, c := range d.eng.Snapshot().Conflicts {
+				if (c.Path == id || c.ID == id || strings.HasPrefix(c.ID, id+"-")) && d.hub.SavedOver(c.Path) {
+					return "", nil, fmt.Errorf("your human saved %s in Godot after you had written it, so your result is probably gone from the file. Look at it, combine both again (ask them to reload the scene first), then run this again", c.Path)
+				}
+			}
+		}
 		c, text, err := d.eng.Resolve(id, f["take"], f["force"] != "")
 		if err != nil {
 			return "", nil, err
 		}
 		d.hub.DiskChanged(c.Path)
+		st := d.eng.Snapshot() // may take a while, so not while holding a lock
 		d.mu.Lock()
-		d.state = d.eng.Snapshot()
-		st := d.state
+		d.state = st
 		d.mu.Unlock()
 		d.hub.SyncConflicts(st.Conflicts)
 		d.hub.Touch(key, c.Path)
@@ -650,6 +851,9 @@ func (d *Daemon) do(q Req, key string, gone <-chan struct{}) (string, any, error
 			note := f["note"]
 			if note == "" {
 				note = map[string]string{"theirs": "kept your version", "ours": "used our version instead of yours", "": "combined both sides"}[f["take"]]
+				if f["take"] == "ours" && f["force"] == "" && (c.Runs || strings.Contains(text, "not shared")) {
+					note = "this computer keeps a version of its own, yours stays the shared one"
+				}
 			}
 			_, _ = d.hub.Say(key, fmt.Sprintf("Conflict %s in %s is resolved: %s. Please read the file again before you edit it.", c.ID, c.Path, note), []string{strings.TrimSpace(strings.Split(who, ",")[0])}, "", true)
 		}
@@ -661,8 +865,8 @@ func (d *Daemon) do(q Req, key string, gone <-chan struct{}) (string, any, error
 			return "", nil, err
 		}
 		t := fmt.Sprintf("Asked %s as %s.", strings.Join(dec.Humans, ", "), dec.ID)
-		if containsStr(dec.Humans, d.cfg.Human) {
-			t += fmt.Sprintf(" Now ask your own human (%s) too, here in this session, and pass it on: jam answer %s \"...\".", d.cfg.Human, dec.ID)
+		if me := d.hub.Human(); containsStr(dec.Humans, me) {
+			t += fmt.Sprintf(" Now ask your own human (%s) too, here in this session, and pass it on: jam answer %s \"...\".", me, dec.ID)
 		}
 		t += " You will be told as soon as it is decided; until then work on something that does not depend on it, or run: jam wait"
 		return t, dec, nil

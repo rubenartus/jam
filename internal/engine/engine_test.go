@@ -16,6 +16,7 @@ import (
 
 type fakeHost struct {
 	open    bool
+	writer  map[string]Writer
 	acked   map[string]int64
 	wrote   map[string]int64
 	agent   map[string]bool

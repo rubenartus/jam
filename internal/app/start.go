@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -66,6 +69,16 @@ func start(o startOpts) error {
 	if err := gitx.CheckVersion(); err != nil {
 		return err
 	}
+	if err := gitx.CheckAddress(o.url); err != nil {
+		return err
+	}
+	quiet := interruptible()
+	defer func() {
+		if ending.Load() {
+			select {} // the last words are being said
+		}
+		quiet()
+	}()
 	dir := o.dir
 	if dir == "" {
 		dir = "."
@@ -82,7 +95,7 @@ func start(o startOpts) error {
 	r, err := gitx.Open(dir)
 	if err != nil {
 		if o.url != "" {
-			if _, err := gitx.Exec("", gitx.Opt{Timeout: time.Minute}, "ls-remote", "--heads", o.url); err != nil {
+			if _, err := gitx.Exec("", gitx.Opt{Timeout: time.Minute}, "ls-remote", "--heads", "--", o.url); err != nil {
 				return netErr(err, o.url)
 			}
 		}
@@ -92,7 +105,7 @@ func start(o startOpts) error {
 			}
 			_ = os.Remove(filepath.Join(dir, ".DS_Store"))
 			if err := step("Copying the project into "+plain(dir), func() error {
-				_, err := gitx.Exec("", gitx.Opt{Timeout: 30 * time.Minute}, "clone", "--quiet", o.url, dir)
+				_, err := gitx.Exec("", gitx.Opt{Timeout: 30 * time.Minute}, "clone", "--quiet", "--", o.url, dir)
 				return err
 			}); err != nil {
 				return err
@@ -108,7 +121,7 @@ func start(o startOpts) error {
 				return err
 			}
 			if o.url != "" {
-				if _, err := gitx.Exec(dir, gitx.Opt{}, "remote", "add", "origin", o.url); err != nil {
+				if _, err := gitx.Exec(dir, gitx.Opt{}, "remote", "add", "--", "origin", o.url); err != nil {
 					return err
 				}
 			}
@@ -128,7 +141,8 @@ func start(o startOpts) error {
 		return fmt.Errorf("this folder already uses the branch %q", cfg.Branch)
 	}
 	if x, ok := client(r); ok { // already running: settings may still change
-		if o.url == "" && o.name == "" && x.run.Version == Version {
+		_, gone := os.Stat(x.run.Root)
+		if o.url == "" && o.name == "" && !older(x.run.Version, Version) && gone == nil { // an old program must not turn back the clock
 			if !looks {
 				say("jam is already running here.")
 			}
@@ -147,11 +161,11 @@ func start(o startOpts) error {
 	have := r.Config("remote." + remote + ".url")
 	switch {
 	case o.url != "" && have == "":
-		if _, err := r.Run("remote", "add", remote, o.url); err != nil {
+		if _, err := r.Run("remote", "add", "--", remote, o.url); err != nil {
 			return err
 		}
 	case o.url != "" && have != o.url && strings.TrimSuffix(strings.TrimSuffix(have, "/"), ".git") != strings.TrimSuffix(strings.TrimSuffix(o.url, "/"), ".git"):
-		return fmt.Errorf("this project already uses %s. To change it: git remote set-url %s %s, then jam", redact(have), remote, o.url)
+		return fmt.Errorf("this project already uses %s. To change it: git remote set-url %s %s, then jam", redact(have), remote, redact(o.url))
 	}
 	if r.Config("remote."+remote+".url") == "" {
 		remote = ""
@@ -228,7 +242,9 @@ func start(o startOpts) error {
 	if err := ignoreLocally(r, "/.jam/local/", ".DS_Store", ".*.jam-*", ".godot/"); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(r.Root, ".jam", "widgets"), 0o755); err != nil {
+	if d, err := behind(r.Root, ".jam/widgets", nil); err != nil {
+		return err
+	} else if err := os.MkdirAll(d, 0o755); err != nil {
 		return err
 	}
 	var hooked []string
@@ -290,6 +306,7 @@ func start(o startOpts) error {
 		}
 	}
 	if o.foreground {
+		quiet() // the background process has its own way to stop
 		return runDaemon(r)
 	}
 	if err := step("Starting in the background", func() error { return spawnDaemon(r) }); err != nil {
@@ -329,6 +346,38 @@ func start(o startOpts) error {
 		say("No known agent program found. For any program that supports MCP: jam setup mcp")
 	}
 	return nil
+}
+
+var ending atomic.Bool
+
+// interruptible makes Ctrl-C end the first start at any point: with the gits
+// it started, and so that the same command works again. It returns how to
+// stop listening.
+func interruptible() func() {
+	stop := make(chan struct{})
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		for {
+			select {
+			case s := <-sig:
+				if end := filling.Load(); end != nil { // the form tidies the screen first
+					(*end)()
+					continue
+				}
+				ending.Store(true)
+				gitx.Abort()
+				if looks {
+					fmt.Print("\r\x1b[K")
+				}
+				fmt.Fprintln(os.Stderr, "jam: interrupted. To go on, run the same command again.")
+				os.Exit(128 + int(s.(syscall.Signal)))
+			case <-stop:
+				return
+			}
+		}
+	}()
+	return sync.OnceFunc(func() { signal.Stop(sig); close(stop) })
 }
 
 func firstWord(s string) string {
@@ -373,7 +422,7 @@ func branchInUse(r *gitx.Repo, remote string) (string, string) {
 	out, _ := r.Run("for-each-ref", "--format=%(objectname)", "refs/jam/peers/")
 	branch, who, last := "", "", int64(-1)
 	for _, id := range strings.Fields(out) {
-		b, err := r.Run("cat-file", "blob", id+":state.json")
+		b, err := r.PeerState(id)
 		if err != nil {
 			continue
 		}
@@ -386,7 +435,7 @@ func branchInUse(r *gitx.Repo, remote string) (string, string) {
 	if !validBranch(orStr(branch, "jam")) { // it came from outside
 		return "", ""
 	}
-	return branch, who
+	return branch, hub.Slug(who) // it came from outside, too
 }
 
 // askBranch explains what is going to happen and asks where. No answer means
@@ -439,7 +488,10 @@ func localBranch(r *gitx.Repo, branch string) error {
 		if out, err := r.Run("status", "--porcelain", "--untracked-files=no"); err != nil || strings.TrimSpace(out) != "" {
 			return fmt.Errorf("you have uncommitted changes on %s, and the branch %q already exists with other content. Commit them first, then run jam again", strings.TrimPrefix(head, "refs/heads/"), branch)
 		}
-		_, err := r.Run("checkout", "--quiet", branch)
+		if p := inTheWay(r, cur, mine); p != "" {
+			return fmt.Errorf("the branch %q has %s, and in this folder there is something else with that name, which git does not know. Move it away first, then run jam again", branch, p)
+		}
+		_, err := r.Run("checkout", "--quiet", branch, "--")
 		return err
 	}
 	if cur != "" && mine == "" {
@@ -450,6 +502,41 @@ func localBranch(r *gitx.Repo, branch string) error {
 	// Same commit, so only the name changes; uncommitted work stays as it is.
 	_, err := r.Run("symbolic-ref", "-m", "jam: start", "HEAD", ref)
 	return err
+}
+
+// inTheWay finds something in this folder that git would destroy without a word
+// to make room for a shared file, because it is ignored. The background
+// process keeps such things.
+func inTheWay(r *gitx.Repo, from, to string) string {
+	ch, err := r.Diff(from, to)
+	if err != nil {
+		return "a file"
+	}
+	for _, c := range ch {
+		if c.Status != "A" {
+			continue
+		}
+		for i := 0; i <= len(c.Path); i++ {
+			if i < len(c.Path) && c.Path[i] != '/' {
+				continue
+			}
+			p := c.Path[:i]
+			fi, err := os.Lstat(filepath.Join(r.Root, p))
+			if err != nil {
+				break
+			}
+			if i == len(c.Path) || !fi.IsDir() {
+				if out, err := r.Run("--literal-pathspecs", "ls-files", "--others", "-z", "--", p); err != nil || out != "" {
+					return p
+				}
+				break
+			}
+		}
+		if p := strings.ToLower(c.Path); p == ".jam" || p == ".jam/local" {
+			return c.Path
+		}
+	}
+	return ""
 }
 
 // usedElsewhere finds another git worktree that is on the same branch.
@@ -505,9 +592,9 @@ func joinBranch(r *gitx.Repo, cfg *Config, u string, fresh bool) error {
 	mine := r.Rev("refs/heads/" + cfg.Branch)
 	on, _ := r.Line("symbolic-ref", "-q", "HEAD")
 	if mine == "" && on != "refs/heads/"+cfg.Branch {
-		if s, _ := r.Run("status", "--porcelain", "--untracked-files=no"); strings.TrimSpace(s) == "" && r.IsAncestor(head, theirs) {
+		if s, _ := r.Run("status", "--porcelain", "--untracked-files=no"); strings.TrimSpace(s) == "" && r.IsAncestor(head, theirs) && inTheWay(r, head, theirs) == "" {
 			// Nothing of our own here: take the shared state right away.
-			_, err := r.Run("checkout", "--quiet", "-b", cfg.Branch, theirs)
+			_, err := r.Run("checkout", "--quiet", "-b", cfg.Branch, theirs, "--")
 			if err == nil {
 				return nil
 			}
@@ -530,7 +617,7 @@ func humansOnRemote(r *gitx.Repo, cfg Config) map[string]bool {
 		if !ok || strings.HasSuffix(ref, "/"+cfg.PeerID) {
 			continue
 		}
-		if b, err := r.Run("cat-file", "blob", id+":state.json"); err == nil {
+		if b, err := r.PeerState(id); err == nil {
 			m[jsonField(b, "human")] = true
 		}
 	}
@@ -539,18 +626,29 @@ func humansOnRemote(r *gitx.Repo, cfg Config) map[string]bool {
 
 func logFile(r *gitx.Repo) string { return filepath.Join(r.JamDir, "log.txt") }
 
-func spawnDaemon(r *gitx.Repo) error {
-	_ = os.Remove(runningFile(r)) // left over after a crash
+// alive reports whether the background process exists, even if it is too busy
+// to answer. Only it holds the lock.
+func alive(r *gitx.Repo) bool {
+	f, err := lockRepo(r)
+	if err != nil {
+		return errors.Is(err, errAlreadyRunning)
+	}
+	f.Close()
+	return false
+}
+
+// launch starts the background process and does not wait for it.
+func launch(r *gitx.Repo) (*exec.Cmd, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if fi, err := os.Stat(logFile(r)); err == nil && fi.Size() > 2<<20 {
 		_ = os.Rename(logFile(r), logFile(r)+".old")
 	}
 	lf, err := os.OpenFile(logFile(r), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer lf.Close()
 	c := exec.Command(exe, "daemon")
@@ -564,7 +662,36 @@ func spawnDaemon(r *gitx.Repo) error {
 		}
 	}
 	c.Env = env
-	if err := c.Start(); err != nil {
+	return c, c.Start()
+}
+
+// relaunch brings jam back after a crash, for a program that cannot wait for
+// it. Not more than twice a minute, in case it cannot run.
+func relaunch(r *gitx.Repo) {
+	mark := filepath.Join(r.JamDir, "relaunch")
+	if fi, err := os.Stat(mark); err == nil && time.Since(fi.ModTime()).Abs() < 30*time.Second {
+		return
+	}
+	if os.WriteFile(mark, nil, 0o600) != nil {
+		return
+	}
+	if c, err := launch(r); err == nil {
+		_ = c.Process.Release()
+	}
+}
+
+func spawnDaemon(r *gitx.Repo) error {
+	for late := time.Now().Add(8 * time.Second); alive(r); { // just starting, or very busy
+		if _, ok := client(r); ok {
+			return nil
+		}
+		if time.Now().After(late) {
+			return errors.New("jam runs in the background, but does not answer right now. Try again in a moment. If that does not help: jam stop, then jam start")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	c, err := launch(r)
+	if err != nil {
 		return err
 	}
 	died := make(chan error, 1)
@@ -574,6 +701,12 @@ func spawnDaemon(r *gitx.Repo) error {
 		case <-died:
 			if _, ok := client(r); ok {
 				return nil // someone else started it at the same moment
+			}
+			if f, err := lockRepo(r); errors.Is(err, errAlreadyRunning) {
+				died = nil // theirs is not ready yet
+				continue
+			} else if err == nil {
+				f.Close()
 			}
 			b, _ := os.ReadFile(logFile(r))
 			ls := strings.Split(strings.TrimSpace(string(b)), "\n")
@@ -590,6 +723,21 @@ func spawnDaemon(r *gitx.Repo) error {
 func stopDaemon(r *gitx.Repo) error {
 	x, ok := client(r)
 	if !ok {
+		y, known := loadRunning(r)
+		if !known || !alive(r) {
+			return nil
+		}
+		// It hangs. The lock shows that this number is still its own.
+		_ = syscall.Kill(y.PID, syscall.SIGTERM)
+		for i := 0; i < 250 && alive(r); i++ { // it may be in the middle of a sync
+			time.Sleep(100 * time.Millisecond)
+		}
+		if alive(r) {
+			_ = syscall.Kill(y.PID, syscall.SIGKILL)
+		}
+		for i := 0; i < 20 && alive(r); i++ {
+			time.Sleep(100 * time.Millisecond)
+		}
 		return nil
 	}
 	_, _ = x.call(Req{Cmd: "shutdown"})
@@ -597,6 +745,9 @@ func stopDaemon(r *gitx.Repo) error {
 		if f, err := lockRepo(r); err == nil {
 			f.Close()
 			return nil
+		}
+		if y, ok := loadRunning(r); ok && y.PID != x.run.PID {
+			return nil // somebody has started a new one already
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

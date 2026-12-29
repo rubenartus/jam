@@ -37,6 +37,19 @@ func machineMade(p string) bool {
 	return e == ".import" || e == ".uid"
 }
 
+// clash is why two versions cannot be combined. Any other error means that git
+// could not do its work just now, which says nothing about the versions.
+type clash string
+
+func (c clash) Error() string { return string(c) }
+
+func (e *Engine) isClash(err error) bool {
+	var c clash
+	var s *tscn.Conflict
+	// What stays unreadable after a repair must not stop everything else.
+	return errors.As(err, &c) || errors.As(err, &s) || damaged(err) && !e.healed.IsZero()
+}
+
 // merge3 combines two versions of one file. Err is nil when it worked.
 func (e *Engine) merge3(p string, base, ours, theirs side) (side, error) {
 	mode := theirs.Mode
@@ -60,27 +73,36 @@ func (e *Engine) merge3(p string, base, ours, theirs side) (side, error) {
 	}
 	if machineMade(p) && theirs.ID != "" {
 		// Import settings may have been changed on purpose on both sides.
-		if path.Ext(p) == ".import" && base.ID != "" && ours.ID != "" {
-			b, e1 := e.R.Blob(base.ID)
+		if path.Ext(p) == ".import" && ours.ID != "" {
+			var b []byte
+			var e1 error
+			if base.ID != "" {
+				b, e1 = e.R.Blob(base.ID)
+			}
 			o, e2 := e.R.Blob(ours.ID)
 			t, e3 := e.R.Blob(theirs.ID)
-			if e1 == nil && e2 == nil && e3 == nil {
-				if m, ok := mergeKeys(b, o, t); ok {
-					id, err := e.R.HashWrite(m)
-					return side{mode, id}, err
-				}
+			if err := errors.Join(e1, e2, e3); err != nil {
+				return side{}, err
+			}
+			m, err := tscn.MergeImport(string(b), string(o), string(t))
+			if err == nil {
+				id, err := e.R.HashWrite([]byte(m))
+				return side{mode, id}, err
+			}
+			if c := (*tscn.Conflict)(nil); errors.As(err, &c) {
+				return side{}, err
 			}
 		}
 		return theirs, nil
 	}
 	switch {
 	case ours.ID == "":
-		return side{}, errors.New("one side deleted the file, the other changed it")
+		return side{}, clash("one side deleted the file, the other changed it")
 	case theirs.ID == "":
-		return side{}, errors.New("one side changed the file, the other deleted it")
+		return side{}, clash("one side changed the file, the other deleted it")
 	}
 	if ours.Mode == "120000" || theirs.Mode == "120000" {
-		return side{}, errors.New("a link was changed on both sides")
+		return side{}, clash("a link was changed on both sides")
 	}
 	o, err := e.R.Blob(ours.ID)
 	if err != nil {
@@ -97,7 +119,7 @@ func (e *Engine) merge3(p string, base, ours, theirs side) (side, error) {
 		}
 	}
 	if isBinary(o) || isBinary(t) || isBinary(b) {
-		return side{}, errors.New("both sides changed a binary file; one version has to be chosen")
+		return side{}, clash("both sides changed a binary file; one version has to be chosen")
 	}
 	if tscn.Handles(p) && base.ID != "" {
 		out, err := tscn.Merge(string(b), string(o), string(t))
@@ -109,52 +131,18 @@ func (e *Engine) merge3(p string, base, ours, theirs side) (side, error) {
 		if errors.As(err, &c) {
 			return side{}, err
 		}
-		// Not understood: fall through to a text merge.
+		// A merge line by line could glue a broken file together and share it.
+		return side{}, clash(fmt.Sprintf("both sides changed it, and one version is not complete or not in Godot's format (%v)", err))
 	}
 	out, clean, err := e.mergeText(b, o, t)
 	if err != nil {
 		return side{}, err
 	}
 	if !clean {
-		return side{}, errors.New("both sides changed the same lines")
+		return side{}, clash("both sides changed the same lines")
 	}
 	id, err := e.R.HashWrite(out)
 	return side{mode, id}, err
-}
-
-// mergeKeys combines "key=value" files line by line, whatever their neighbours
-// are. The shared version wins where both changed the same key.
-func mergeKeys(b, o, t []byte) ([]byte, bool) {
-	read := func(x []byte) map[string]string {
-		m := map[string]string{}
-		sec := ""
-		for _, l := range strings.Split(string(x), "\n") {
-			if strings.HasPrefix(l, "[") {
-				sec = l
-			}
-			if k, v, ok := strings.Cut(l, "="); ok {
-				m[sec+k] = v
-			}
-		}
-		return m
-	}
-	bm, om := read(b), read(o)
-	var out []string
-	sec := ""
-	for _, l := range strings.Split(string(t), "\n") {
-		if strings.HasPrefix(l, "[") {
-			sec = l
-		}
-		if k, v, ok := strings.Cut(l, "="); ok {
-			if bv, in := bm[sec+k]; in && bv == v {
-				if ov, in := om[sec+k]; in {
-					l = k + "=" + ov
-				}
-			}
-		}
-		out = append(out, l)
-	}
-	return []byte(strings.Join(out, "\n")), true
 }
 
 func (e *Engine) mergeText(b, o, t []byte) ([]byte, bool, error) {
@@ -179,135 +167,187 @@ func (e *Engine) mergeText(b, o, t []byte) ([]byte, bool, error) {
 	return nil, false, err
 }
 
-type mergeTree struct {
-	tree  string
-	paths []string
-	st    map[string][4]side
-	kinds []string
-}
+const whyFolder = "a file on one side is a folder on the other; the folder was kept"
 
-func (e *Engine) rawMerge(ours, theirs string, renames bool) (*mergeTree, error) {
-	args := []string{}
-	if !renames {
-		args = append(args, "-c", "merge.renames=false", "-c", "diff.renames=false")
+// base finds what two versions of the project have in common. Branches that
+// met more than once (somebody merged by hand) have several such commits;
+// these are merged first, as git does it.
+func (e *Engine) base(ours, theirs string) (string, error) {
+	out, err := e.R.Run("merge-base", "--all", ours, theirs)
+	if err != nil && gitx.Code(err) != 1 {
+		return "", err
 	}
-	args = append(args, "merge-tree", "--write-tree", "--allow-unrelated-histories", "--messages", "-z", ours, theirs)
-	out, err := e.R.Run(args...)
-	if c := gitx.Code(err); c != 0 && c != 1 {
-		return nil, err
+	all := strings.Fields(out)
+	if len(all) == 0 {
+		if e.st.LastRemote == "" {
+			return "", nil
+		}
+		// They had a common past. If a commit is missing, every file would
+		// look as if both sides had made it.
+		if ok, err := e.whole(ours); err != nil {
+			return "", err
+		} else if !ok {
+			return "", errors.New("bad object: a part of the history is missing here")
+		}
+		return "", nil
 	}
-	f := strings.Split(out, "\x00")
-	m := &mergeTree{tree: f[0], st: map[string][4]side{}}
-	i := 1
-	for ; i < len(f) && f[i] != ""; i++ {
-		meta, p, ok := strings.Cut(f[i], "\t")
-		w := strings.Fields(meta)
-		if !ok || len(w) != 3 {
-			return nil, fmt.Errorf("could not read git's merge result: %q", f[i])
+	b := all[0]
+	for _, next := range all[1:] {
+		out, err := e.R.Run("merge-tree", "--write-tree", "--allow-unrelated-histories", b, next)
+		if c := gitx.Code(err); c != 0 && c != 1 {
+			return "", err
 		}
-		s, seen := m.st[p]
-		if !seen {
-			m.paths = append(m.paths, p)
+		b, err = e.R.RunOpt(gitx.Opt{Env: e.identity()}, "commit-tree", firstLine(out), "-p", b, "-p", next, "-m", "jam: common past")
+		if err != nil {
+			return "", err
 		}
-		s[w[2][0]-'0'] = side{w[0], w[1]}
-		m.st[p] = s
+		b = strings.TrimSpace(b)
 	}
-	// Messages: <number of paths> paths... <kind> <text>
-	for i++; i < len(f); {
-		n := 0
-		if _, err := fmt.Sscanf(f[i], "%d", &n); err != nil {
-			break
-		}
-		if i+n+2 >= len(f) {
-			break
-		}
-		m.kinds = append(m.kinds, f[i+n+1])
-		i += n + 3
-	}
-	return m, nil
-}
-
-func (m *mergeTree) complex() bool {
-	for _, k := range m.kinds {
-		switch k {
-		case "Auto-merging", "CONFLICT (contents)", "CONFLICT (binary)", "CONFLICT (modify/delete)":
-		default:
-			return true
-		}
-	}
-	return false
+	return b, nil
 }
 
 // mergeCommits works entirely inside git's database. For every file that
 // cannot be combined, the result keeps the already published version, so what
 // everyone else runs never breaks; our version is reported as a conflict.
+//
+// It goes by path, and does not leave this to git merge-tree: that one puts
+// scenes together line by line, takes alike files for each other when it
+// follows a rename, and can drop a file that both sides moved without a word.
 func (e *Engine) mergeCommits(ours, theirs string) (string, []rawConflict, error) {
-	m, err := e.rawMerge(ours, theirs, true)
+	base, err := e.base(ours, theirs)
 	if err != nil {
 		return "", nil, err
 	}
-	if m.complex() {
-		if m, err = e.rawMerge(ours, theirs, false); err != nil {
+	do, err := e.R.Diff(base, ours)
+	if err != nil {
+		return "", nil, err
+	}
+	dt, err := e.R.Diff(base, theirs)
+	if err != nil {
+		return "", nil, err
+	}
+	out, err := e.R.Run("ls-tree", "-r", "-z", "--name-only", "--full-tree", theirs)
+	if err != nil {
+		return "", nil, err
+	}
+	files := map[string]bool{} // of the result
+	for _, p := range strings.Split(strings.TrimSuffix(out, "\x00"), "\x00") {
+		files[p] = p != ""
+	}
+	mine, they := map[string]bool{}, map[string]side{}
+	for _, c := range do {
+		mine[c.Path] = true
+	}
+	for _, c := range dt {
+		they[c.Path] = side{c.New[0], c.New[1]}
+	}
+	edits := map[string]side{}  // where the result differs from theirs
+	all := map[string][3]side{} // changed on both sides: base, ours, theirs
+	look := false
+	for _, c := range do {
+		b, o := side{c.Old[0], c.Old[1]}, side{c.New[0], c.New[1]}
+		t, both := they[c.Path]
+		switch {
+		case !both:
+			edits[c.Path], files[c.Path] = o, o.ID != ""
+		case o.ID != "" || t.ID != "": // or both deleted it
+			all[c.Path], files[c.Path] = [3]side{b, o, t}, true
+			look = look || o.ID == "" || t.ID == "" || b.ID == ""
+		}
+	}
+	if look && base != "" {
+		if err := e.follow(base, ours, theirs, mine, they, all, edits, files); err != nil {
 			return "", nil, err
+		}
+	}
+	dirs := map[string]bool{}
+	for p, there := range files {
+		for d := path.Dir(p); there && d != "." && !dirs[d]; d = path.Dir(d) {
+			dirs[d] = true
 		}
 	}
 	var confs []rawConflict
-	edits := map[string]side{}
-	for _, p := range m.paths {
-		s := m.st[p]
-		if _, inOurs := e.R.TreeEntry(ours, p); !inOurs {
-			if _, inTheirs := e.R.TreeEntry(theirs, p); !inTheirs {
-				// A file on one side is a folder on the other. The folder stays.
-				rc := rawConflict{Path: p, Structural: true, Base: s[1], Ours: s[2], Theirs: s[3], Why: "a file on one side is a folder on the other; the folder was kept"}
-				if i := strings.LastIndex(p, "~"); i > 0 {
-					rc.Path = p[:i]
-				}
-				edits[p] = side{}
-				confs = append(confs, rc)
-				continue
-			}
-		}
-		r, err := e.merge3(p, s[1], s[2], s[3])
-		if err == nil {
-			edits[p] = r
+	for p, there := range files {
+		if !there || !dirs[p] {
 			continue
 		}
-		edits[p] = s[3]
-		confs = append(confs, rawConflict{Path: p, Base: s[1], Ours: s[2], Theirs: s[3], Why: err.Error()})
-	}
-	// Scenes git merged line by line are merged again by meaning, because a
-	// clean text merge can still be a broken scene.
-	bases, _ := e.R.Run("merge-base", "--all", ours, theirs)
-	if bl := strings.Fields(bases); len(bl) == 1 {
-		dt, err := e.R.Diff(bl[0], theirs)
-		if err != nil {
+		b, e1 := e.R.EntryAt(base, p)
+		o, e2 := e.R.EntryAt(ours, p)
+		t, e3 := e.R.EntryAt(theirs, p)
+		if err := errors.Join(e1, e2, e3); err != nil {
 			return "", nil, err
 		}
-		do, err := e.R.Diff(bl[0], ours)
-		if err != nil {
-			return "", nil, err
-		}
-		mine := map[string]bool{}
-		for _, c := range do {
-			mine[c.Path] = c.Status == "M"
-		}
-		for _, c := range dt {
-			if _, done := edits[c.Path]; done || c.Status != "M" || !mine[c.Path] || !tscn.Handles(c.Path) {
-				continue
-			}
-			b, _ := e.R.TreeEntry(bl[0], c.Path)
-			o, _ := e.R.TreeEntry(ours, c.Path)
-			t, _ := e.R.TreeEntry(theirs, c.Path)
-			r, err := e.merge3(c.Path, side(b), side(o), side(t))
-			if err != nil {
-				confs = append(confs, rawConflict{Path: c.Path, Base: side(b), Ours: side(o), Theirs: side(t), Why: err.Error()})
-				r = side(t)
-			}
-			edits[c.Path] = r
-		}
+		confs = append(confs, rawConflict{Path: p, Structural: true, Base: side(b), Ours: side(o), Theirs: side(t), Why: whyFolder})
+		edits[p] = side{}
+		delete(all, p)
 	}
-	tree, err := e.editTree(m.tree, edits)
+	for p, v := range all {
+		r, err := e.merge3(p, v[0], v[1], v[2])
+		if err != nil {
+			if !e.isClash(err) {
+				return "", nil, err
+			}
+			confs = append(confs, rawConflict{Path: p, Base: v[0], Ours: v[1], Theirs: v[2], Why: err.Error()})
+			r = v[2]
+		}
+		edits[p] = r
+	}
+	tree, err := e.editTree(theirs+"^{tree}", edits)
 	return tree, confs, err
+}
+
+// follow lets a change go along with a file that the other side has renamed.
+// Where the new name is taken by something else, the file stays a conflict
+// between "deleted" and "changed" under its old name.
+func (e *Engine) follow(base, ours, theirs string, mine map[string]bool, they map[string]side, all map[string][3]side, edits map[string]side, files map[string]bool) error {
+	ro, err := e.renames(base, ours)
+	if err != nil {
+		return err
+	}
+	rt, err := e.renames(base, theirs)
+	if err != nil {
+		return err
+	}
+	for p, old := range ro {
+		if v, both := all[p]; both { // both have put something there: the same file?
+			if rt[p] == old {
+				b, err := e.R.EntryAt(base, old)
+				if err != nil {
+					return err
+				}
+				v[0] = side(b)
+				all[p] = v
+			}
+			continue
+		}
+		if v, ok := all[old]; ok && v[1].ID == "" {
+			all[p] = [3]side{v[0], edits[p], v[2]}
+			delete(all, old)
+			edits[old], files[old] = side{}, false
+		}
+	}
+	for p, old := range rt {
+		if v, ok := all[old]; ok && v[2].ID == "" && !mine[p] {
+			all[p] = [3]side{v[0], v[1], they[p]}
+			delete(all, old)
+			files[old] = false
+		}
+	}
+	return nil
+}
+
+// renames lists the files that got a new name between two commits: new to old.
+func (e *Engine) renames(from, to string) (map[string]string, error) {
+	out, err := e.R.Run("diff-tree", "-r", "-z", "-M", "--diff-filter=R", "--name-status", from, to)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]string{}
+	f := strings.Split(out, "\x00")
+	for i := 0; i+2 < len(f); i += 3 {
+		m[f[i+2]] = f[i+1]
+	}
+	return m, nil
 }
 
 // editTree returns tree with some files replaced (or removed, for a zero side).
@@ -317,6 +357,7 @@ func (e *Engine) editTree(tree string, edits map[string]side) (string, error) {
 	}
 	idx := filepath.Join(e.R.JamDir, "index.edit")
 	_ = os.Remove(idx)
+	_ = os.Remove(idx + ".lock") // left by one that was killed
 	defer os.Remove(idx)
 	env := []string{"GIT_INDEX_FILE=" + idx}
 	if _, err := e.R.RunOpt(gitx.Opt{Env: env}, "read-tree", tree); err != nil {

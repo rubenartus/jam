@@ -451,9 +451,12 @@ func TestAttackDotGodot(t *testing.T) {
 
 // 15: names that JSON cannot hold
 func TestAttackLatin1NameHeld(t *testing.T) {
-	t.Skip("known: names that are not UTF-8 lose their hold after a restart")
 	a, b := duo(t)
 	n := "caf\xe9.txt"
+	if os.WriteFile(b.at(n), nil, 0o644) != nil {
+		t.Skip("this disk only takes names that are valid text")
+	}
+	b.rm(n)
 	a.write(n, "1\n")
 	a.settle(b)
 	a.write(n, "ann\n")

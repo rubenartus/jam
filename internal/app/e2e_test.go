@@ -207,12 +207,10 @@ func TestStartAndSync(t *testing.T) {
 	b.wants("player.gd", "1\n2\n3\n4\n5\n6\n7\n")
 	b.write("enemy.gd", "boo\n")
 	a.wants("enemy.gd", "boo\n")
-	if !strings.Contains(a.read("addons/jam/jam_2.gd"), "EditorPlugin") || !strings.Contains(b.read("project.godot"), "addons/jam/plugin.cfg") {
+	if !strings.Contains(a.read("addons/jam/jam_3.gd"), "EditorPlugin") || !strings.Contains(b.read("project.godot"), "addons/jam/plugin.cfg") {
 		t.Fatal("no plugin")
 	}
-	if s := a.git("status", "--porcelain"); s != "" {
-		t.Fatal(s)
-	}
+	a.eventually("a clean git status", func() bool { return a.git("status", "--porcelain") == "" })
 	a.eventually("ben is online", func() bool { return strings.Contains(a.jam("status"), "ben: online") })
 	a.jam("doctor")
 	if out := a.jam("start"); !strings.Contains(out, "already running") {

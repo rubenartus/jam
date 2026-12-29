@@ -12,17 +12,27 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 )
 
 // site is where finished versions are published.
 var site = "https://github.com/rubenartus/jam/releases"
 
+// program is the file that upgrade replaces.
+var program = os.Executable
+
+// The checksums come from the same place as the program. They find a damaged
+// or cut off download, but do not help against somebody who controls that
+// place. Against others on the way there is https, and that no redirect may
+// lead away from GitHub.
+
 // upgrade replaces this program by the newest published version.
 func upgrade(only bool) (string, error) {
-	c := &http.Client{Timeout: 5 * time.Minute}
+	c := &http.Client{Timeout: 5 * time.Minute, CheckRedirect: sameSource}
 	tag, err := newest(c)
 	if err != nil {
 		return "", err
@@ -34,7 +44,7 @@ func upgrade(only bool) (string, error) {
 	if only {
 		return fmt.Sprintf("jam %s is available, you have %s. Get it with: jam upgrade", v, Version), nil
 	}
-	self, err := os.Executable()
+	self, err := program()
 	if err != nil {
 		return "", err
 	}
@@ -71,8 +81,18 @@ func upgrade(only bool) (string, error) {
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
+	// What an upgrade left that was killed.
+	olds, _ := filepath.Glob(filepath.Join(filepath.Dir(self), ".jam.new.*"))
+	for _, o := range olds {
+		if fi, err := os.Lstat(o); err == nil && time.Since(fi.ModTime()) > 24*time.Hour {
+			_ = os.Remove(o)
+		}
+	}
 	_, err = f.Write(b)
 	if e := f.Chmod(0o755); err == nil {
+		err = e
+	}
+	if e := f.Sync(); err == nil { // or a power cut could leave an empty program
 		err = e
 	}
 	if e := f.Close(); err == nil {
@@ -83,8 +103,17 @@ func upgrade(only bool) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, tmp, "version").CombinedOutput(); err != nil || !strings.Contains(string(out), v) {
-		return "", fmt.Errorf("the new version does not run here, so nothing was changed: %s", strings.TrimSpace(string(out)))
+	var out []byte
+	for i := 0; i < 20; i++ {
+		// Linux refuses to start a file for as long as anybody has it open for
+		// writing, also a child of ours that is just being started.
+		if out, err = exec.CommandContext(ctx, tmp, "version").CombinedOutput(); !errors.Is(err, syscall.ETXTBSY) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil || strings.TrimSpace(string(out)) != "jam "+v {
+		return "", fmt.Errorf("the new version does not run here, so nothing was changed: %s", orStr(strings.TrimSpace(string(out)), fmt.Sprint(err)))
 	}
 	if err := os.Rename(tmp, self); err != nil {
 		return "", err
@@ -92,20 +121,45 @@ func upgrade(only bool) (string, error) {
 	return fmt.Sprintf("jam %s is now %s. Running projects switch over by themselves at the next jam command. If Godot is open, restart it once.", Version, v), nil
 }
 
+var tagRe = regexp.MustCompile(`^v[0-9]+(\.[0-9]+)+([.-][0-9A-Za-z.-]+)?$`)
+
 // newest asks where the "latest" page leads to; that needs no account.
 func newest(c *http.Client) (string, error) {
 	n := *c
 	n.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	r, err := n.Get(site + "/latest")
-	if err != nil {
-		return "", fmt.Errorf("the download page cannot be reached: %w", err)
+	u := site + "/latest"
+	for i := 0; i < 5; i++ { // more than one if the project was renamed
+		r, err := n.Get(u)
+		if err != nil {
+			return "", fmt.Errorf("the download page cannot be reached: %w", err)
+		}
+		r.Body.Close()
+		to, err := r.Location()
+		if err != nil || r.StatusCode/100 != 3 {
+			break
+		}
+		if err := sameSource(&http.Request{URL: to}, []*http.Request{r.Request}); err != nil {
+			return "", err
+		}
+		if dir, tag := path.Split(to.Path); strings.HasSuffix(dir, "/tag/") && tagRe.MatchString(tag) {
+			return tag, nil
+		}
+		u = to.String()
 	}
-	defer r.Body.Close()
-	tag := path.Base(r.Header.Get("Location"))
-	if r.StatusCode/100 != 3 || !strings.HasPrefix(tag, "v") {
-		return "", fmt.Errorf("no published version was found at %s", site)
+	return "", fmt.Errorf("no published version was found at %s", site)
+}
+
+// sameSource lets a download be passed on only within GitHub and never to an
+// unprotected address.
+func sameSource(to *http.Request, via []*http.Request) error {
+	from, h := via[0].URL, to.URL.Hostname()
+	if len(via) > 10 {
+		return errors.New("the download page leads round in circles")
 	}
-	return tag, nil
+	if to.URL.Scheme == from.Scheme && (to.URL.Host == from.Host || from.Hostname() == "github.com" && strings.HasSuffix(h, ".githubusercontent.com")) {
+		return nil
+	}
+	return fmt.Errorf("the download was sent on to %s, which is not where jam is published. Nothing was changed. In a hotel or a train: sign in to the network first", to.URL.Host)
 }
 
 // upgradeProgress hears how much of the download is there.

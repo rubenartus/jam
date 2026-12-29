@@ -6,6 +6,7 @@
 import { spawn, spawnSync } from "node:child_process"
 
 const JAM = "__JAM__"
+const PATIENCE = 12000 // ms; a report that takes longer than this is given up
 const AUTO = "[jam, automatic: not typed by your human]"
 
 // OpenCode's names for tools and their inputs, in the words jam knows.
@@ -32,6 +33,7 @@ function bridge({ dir, parentOf, send, forget }) {
   const sessions = new Map()
   const busy = new Set()
   let closed = false
+  let hung = 0 // when jam last took too long
   const roots = new Map()
 
   const state = (id) => {
@@ -44,7 +46,12 @@ function bridge({ dir, parentOf, send, forget }) {
     if (roots.has(id)) return roots.get(id)
     let top = id
     for (let i = 0; i < 10; i++) {
-      const up = await parentOf(top)
+      let up
+      try {
+        up = await parentOf(top)
+      } catch {
+        return id // not known right now; ask again next time
+      }
       if (!up) break
       top = up
     }
@@ -61,6 +68,10 @@ function bridge({ dir, parentOf, send, forget }) {
     p.on("close", () => busy.delete(p))
     const done = new Promise((resolve) => {
       let out = "", err = ""
+      if (what === "event") {
+        const t = setTimeout(() => (p.kill("SIGKILL"), (hung = Date.now()), resolve({ code: 0, out: "", err: "" })), PATIENCE)
+        p.on("close", () => clearTimeout(t))
+      }
       p.stdout.on("data", (d) => (out += d))
       p.stderr.on("data", (d) => (err += d))
       p.stdin.on("error", () => {})
@@ -72,6 +83,8 @@ function bridge({ dir, parentOf, send, forget }) {
   }
 
   async function tell(event, id, more) {
+    // One step may wait for a jam that hangs, not each one.
+    if (Date.now() - hung < 30000 && event.endsWith("ToolUse")) return { text: "", deny: "", more: "" }
     try {
       const r = await start("event", input(event, id, more)).done
       const o = r.out.trim() ? JSON.parse(r.out) : {}

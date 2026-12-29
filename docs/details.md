@@ -6,7 +6,7 @@ The first time, jam asks which branch to use. That branch gets many small automa
 
 It also asks whether Claude Code may use the everyday jam commands in this project without asking each time. Later: `jam setup claude --allow`.
 
-The installer puts one file in `~/.local/bin`, checks its checksum, needs no admin rights and asks before it changes your PATH. git must be 2.38 or newer.
+The installer puts one file in `~/.local/bin`, checks its checksum, needs no admin rights and asks before it changes your PATH. The checksum finds a damaged download. It comes from the same place as jam, so it does not help if that GitHub account is taken over. git must be 2.38 or newer.
 
 ## What it does
 
@@ -41,15 +41,16 @@ The first start of OpenCode in a project can take a minute with an empty screen:
 - After an update of jam, save everything and restart Godot once if jam asks for it.
 - Codex: use version 0.180 or newer (`npm install -g @openai/codex`).
 - Only jam with people you trust. Whoever can write to the repository can change files that you and your agents run.
+- Settings that make agent programs or editors start something by themselves (hooks, MCP servers, tasks) are shared too, but on each computer a new version waits until its human agrees.
 - Messages and presence are stored in the repository too, outside the normal history. Keep the repository private.
 - `.env` files, private keys and files over 95 MB are not shared. `jam guide sync` has the full list.
-- Close Claude Code sessions before removing jam. To disconnect: `jam stop`, then `jam setup claude codex opencode gemini cursor --remove`.
+- Close Claude Code sessions before removing jam. To disconnect: `jam stop`, then `jam setup claude codex opencode gemini cursor --remove`. Settings files that nobody else changed since are then exactly as they were before jam.
 
 ## In the terminal
 
 `jam` alone opens a live view: the team, open conflicts and questions, and a timeline. Keys: `m` message, `a` answer, `s` milestone, `p` pause, `d` dashboard, `q` close. `jam say`, `jam answer`, `jam resolve` and `jam set` ask for what you leave out.
 
-Agents, pipes and `--json` get plain text. `JAM_PLAIN=1` gives it to you too, `NO_COLOR=1` only drops the colours.
+Agents, pipes and `--json` get plain text. `JAM_PLAIN=1` gives it to you too, `NO_COLOR=1` only drops the colours. With a screen reader, set `ACCESSIBLE=1`: plain lines, simple questions, nothing that redraws itself.
 
 ## Build and test
 

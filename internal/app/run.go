@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -133,7 +134,9 @@ func runMain(argv []string) (int, error) {
 		defer stty(old)
 	}
 	sig := make(chan os.Signal, 4)
-	signal.Notify(sig, syscall.SIGWINCH, syscall.SIGTERM, syscall.SIGHUP)
+	// SIGINT too: the keyboard sends none in raw mode, but others can, and jam
+	// must not end before it has put the terminal back.
+	signal.Notify(sig, syscall.SIGWINCH, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT)
 	go func() {
 		for s := range sig {
 			if s == syscall.SIGWINCH {
@@ -167,6 +170,7 @@ func runMain(argv []string) (int, error) {
 	done := make(chan struct{})
 	go func() { // the waker
 		var typed int64
+		off := 0
 		for {
 			select {
 			case <-done:
@@ -175,6 +179,11 @@ func runMain(argv []string) (int, error) {
 			}
 			c, ok := client(r)
 			if !ok {
+				if off++; off%10 == 0 {
+					if cfg, err := loadConfig(r); err == nil && cfg.Auto {
+						relaunch(r) // it crashed, and an idle agent does not notice
+					}
+				}
 				continue
 			}
 			res, err := c.call(Req{As: key, Cmd: "parked"})
@@ -198,21 +207,47 @@ func runMain(argv []string) (int, error) {
 			wr.Unlock()
 		}
 	}()
-	buf := make([]byte, 32<<10)
-	for {
-		n, err := tty.Read(buf)
-		if n > 0 {
-			t.out(buf[:n])
-			_, _ = os.Stdout.Write(buf[:n])
+	read := make(chan struct{}, 1)
+	var writing atomic.Bool
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := tty.Read(buf)
+			if n > 0 {
+				t.out(buf[:n])
+				writing.Store(true) // may take long, if the human stopped the output with ctrl+s
+				_, _ = os.Stdout.Write(buf[:n])
+				writing.Store(false)
+				select {
+				case read <- struct{}{}:
+				default:
+				}
+			}
+			if err != nil { // nobody has this terminal open any more
+				return
+			}
 		}
-		if err != nil { // the program ended
-			break
-		}
-	}
+	}()
 	err = cmd.Wait()
 	close(done)
+	// The last words are still on their way. Something the program left in the
+	// background may keep the terminal open for ever, so silence is enough.
+	for quiet := false; !quiet; {
+		select {
+		case <-closed:
+			quiet = true
+		case <-read:
+		case <-time.After(500 * time.Millisecond):
+			quiet = !writing.Load()
+		}
+	}
 	var xe *exec.ExitError
 	if errors.As(err, &xe) {
+		if ws, ok := xe.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal()), nil // as shells do
+		}
 		return max(xe.ExitCode(), 1), nil
 	}
 	return 0, nil

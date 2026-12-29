@@ -198,7 +198,7 @@ function draw(v){V=v;skew=v.now-Date.now();
  const R=document.documentElement;R.dataset.theme=v.settings.theme;R.dataset.density=v.settings.density;if(v.settings.accent)R.style.setProperty("--accent",v.settings.accent);else R.style.removeProperty("--accent");
  $("title").textContent=v.settings.title;document.title=(v.conflicts.length?"("+v.conflicts.length+") ":"")+v.settings.title;
  const own=v.settings.style?"/style.css?v="+v.settings.style:"";if((own0||"")!==own){own0=own;if(own)$("own").href=own;else $("own").removeAttribute("href");$("own").onload=pack}
- team(v);syncLine(v);feed(v);
+ for(const f of[team,syncLine,feed])try{f(v)}catch(e){console.error(e)}
  $("probs").replaceChildren(...(v.settings.problems||[]).map(p=>el("p","prob",p)));
  const live=new Set(),want={top:[],main:[],bottom:[]},slots={};
  for(const w of v.widgets){if(w.hidden)continue;live.add(w.key);let t=tiles.get(w.key);if(!t){t=make(w);tiles.set(w.key,t)}fill(t,w);t.dataset.name=w.file.split("/").pop().replace(/\.[^.]+$/,"");if(w.slot)slots[w.slot]=t;else want[w.place].push(t)}

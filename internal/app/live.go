@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"strings"
+	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -35,6 +36,7 @@ type live struct {
 	fresh  map[string]time.Time
 	help   bool
 	busy   bool
+	asked  bool // an answer from the background process is still to come
 }
 
 type (
@@ -62,11 +64,14 @@ func (m live) load() tea.Cmd {
 			if c == nil {
 				x, ok := client(r)
 				if !ok {
+					if x, ok := loadRunning(r); ok && syscall.Kill(x.PID, 0) == nil {
+						break
+					}
 					return viewMsg{err: "jam is not running. Start it with: jam start"}
 				}
 				c = x
 			}
-			if res, err := c.call(Req{Cmd: "status"}); err == nil && res.OK {
+			if res, err := c.callIn(Req{Cmd: "status"}, 5*time.Second); err == nil && res.OK {
 				if v, ok := as[FullView](res.Data); ok {
 					return viewMsg{v: v, c: c, port: c.run.Port}
 				}
@@ -111,8 +116,13 @@ func (m live) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case beatMsg:
 		m.tick++
+		if m.asked { // one question at a time, however slow the answer
+			return m, beat()
+		}
+		m.asked = true
 		return m, tea.Batch(m.load(), beat())
 	case viewMsg:
+		m.asked = false
 		m.gone = x.err
 		m.c = x.c
 		if x.err != "" {
@@ -266,7 +276,7 @@ func (m live) draw() string {
 	}
 	w := m.w - 4
 	if w < 24 || m.h < 8 {
-		return "This window is too small for the live view."
+		return ansi.Truncate("This window is too small for the live view.", m.w, "")
 	}
 	if !m.got {
 		t := m.gone

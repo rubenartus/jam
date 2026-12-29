@@ -1,7 +1,9 @@
 package app
 
 import (
+	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,9 +21,14 @@ type screen struct {
 	out  strings.Builder
 	done chan struct{}
 	kill func()
+
+	signal func(os.Signal)
+	pid    func() string
 }
 
-func (p *pc) screen(args ...string) *screen {
+func (p *pc) screen(args ...string) *screen { return p.screenWith(nil, args...) }
+
+func (p *pc) screenWith(env []string, args ...string) *screen {
 	p.t.Helper()
 	c := exec.Command(bin, args...)
 	c.Dir = p.dir
@@ -31,11 +38,12 @@ func (p *pc) screen(args ...string) *screen {
 		}
 	}
 	c.Env = append(c.Env, "TERM=xterm-256color", "COLORTERM=truecolor")
+	c.Env = append(c.Env, env...)
 	f, err := pty.StartWithSize(c, &pty.Winsize{Rows: 40, Cols: 120})
 	if err != nil {
 		p.t.Fatal(err)
 	}
-	s := &screen{t: p.t, done: make(chan struct{}), in: func(k string) { _, _ = f.WriteString(k) }, kill: func() { _ = c.Process.Kill() }}
+	s := &screen{t: p.t, done: make(chan struct{}), in: func(k string) { _, _ = f.WriteString(k) }, kill: func() { _ = c.Process.Kill() }, signal: func(x os.Signal) { _ = c.Process.Signal(x) }, pid: func() string { return strconv.Itoa(c.Process.Pid) }}
 	go func() {
 		b := make([]byte, 8192)
 		for {

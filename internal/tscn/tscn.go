@@ -15,8 +15,8 @@ import (
 
 type prop struct {
 	key  string
-	lhs  string // the key as written, including any space before "="
-	raw  string // everything after "=", possibly over several lines
+	lhs  string // the key as written, with "=" and any space around it
+	raw  string // the value, possibly over several lines
 	note bool   // a comment line
 }
 
@@ -28,7 +28,8 @@ type section struct {
 	attrs  map[string]string
 	key    string
 	props  []prop
-	gap    bool // a blank line follows the header
+	at     map[string]int // where a property is in props, for parsed sections
+	gap    bool           // a blank line follows the header
 }
 
 type doc struct {
@@ -81,6 +82,14 @@ func (d *depth) open() bool { return d.inStr || d.n > 0 }
 
 var attrRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)=`)
 
+// isNumber is also true for an attribute that is not there.
+func isNumber(s string) bool {
+	_, err := strconv.Atoi(unq(s))
+	return s == "" || err == nil
+}
+
+var idRe = regexp.MustCompile(`^(?:\w+|"[^"\\]+")$`)
+
 func parseHeader(h string) (string, map[string]string, error) {
 	body := strings.TrimSpace(h)
 	if len(body) < 2 || body[0] != '[' || body[len(body)-1] != ']' {
@@ -100,6 +109,9 @@ func parseHeader(h string) (string, map[string]string, error) {
 		}
 		name := rest[m[2]:m[3]]
 		rest = rest[m[1]:]
+		// Godot writes "binds= [1]", with a space.
+		gap := rest[:len(rest)-len(strings.TrimLeft(rest, " "))]
+		rest = rest[len(gap):]
 		var d depth
 		end := len(rest)
 		for i := 0; i < len(rest); i++ {
@@ -112,7 +124,10 @@ func parseHeader(h string) (string, map[string]string, error) {
 				i++ // keep an escaped quote inside the string
 			}
 		}
-		attrs[name] = rest[:end]
+		if _, twice := attrs[name]; twice || end == 0 || rest[0] == '"' && strRe.FindString(rest[:end]) != rest[:end] {
+			return kind, attrs, fmt.Errorf("bad header attribute %s in %q", name, h)
+		}
+		attrs[name] = gap + rest[:end]
 		rest = strings.TrimSpace(rest[end:])
 	}
 	return kind, attrs, nil
@@ -125,16 +140,49 @@ func unq(s string) string {
 	return s
 }
 
+// crlf tells a file with Windows line ends from one that only has them inside
+// some string, where they are part of the text.
+func crlf(s string) bool {
+	n := strings.Count(s, "\r\n")
+	return n > 0 && n == strings.Count(s, "\n")
+}
+
+// keyEnd finds the "=" after a property name. Godot puts names with special
+// characters in quotes.
+func keyEnd(ln string) int {
+	i := len(ln) - len(strings.TrimLeft(ln, " \t"))
+	if i < len(ln) && ln[i] == '"' {
+		for i++; i < len(ln) && ln[i] != '"'; i++ {
+			if ln[i] == '\\' {
+				i++
+			}
+		}
+	}
+	if i >= len(ln) {
+		return -1
+	}
+	if n := strings.IndexByte(ln[i:], '='); n >= 0 {
+		return i + n
+	}
+	return -1
+}
+
 func parse(src string) (*doc, error) {
-	src = strings.ReplaceAll(src, "\r\n", "\n")
+	if crlf(src) {
+		src = strings.ReplaceAll(src, "\r\n", "\n")
+	}
 	if strings.Contains(src, "\n<<<<<<< ") || strings.HasPrefix(src, "<<<<<<< ") {
 		return nil, errors.New("contains git conflict markers")
+	}
+	if strings.ContainsAny(src, "\x00\x01\x02") {
+		return nil, errors.New("contains control characters") // they mark places while merging
 	}
 	d := &doc{}
 	lines := strings.Split(src, "\n")
 	cur := &section{key: "@top"}
 	d.secs = append(d.secs, cur)
 	seen := map[string]bool{"@top": true}
+	byID := map[string]*section{}
 	for i := 0; i < len(lines); i++ {
 		ln := lines[i]
 		t := strings.TrimSpace(ln)
@@ -151,17 +199,18 @@ func parse(src string) (*doc, error) {
 			for n := 2; hasProp(cur, k); n++ {
 				k = fmt.Sprintf(";%d%s", n, t)
 			}
-			cur.props = append(cur.props, prop{key: k, lhs: ln, note: true})
+			cur.add(prop{key: k, lhs: ln, note: true})
 			continue
 		}
 		if t[0] == '[' {
 			var dp depth
 			dp.feed(ln)
+			from := i
 			for dp.open() && i+1 < len(lines) {
 				i++
-				ln += "\n" + lines[i]
 				dp.feed("\n" + lines[i])
 			}
+			ln = strings.Join(lines[from:i+1], "\n")
 			if dp.open() {
 				return nil, fmt.Errorf("section header never ends: %q", t)
 			}
@@ -171,7 +220,27 @@ func parse(src string) (*doc, error) {
 			}
 			cur = &section{header: strings.TrimSpace(ln), kind: kind, attrs: attrs}
 			cur.key = keyOf(cur)
+			if (kind == "ext_resource" || kind == "sub_resource") && !idRe.MatchString(attrs["id"]) || kind == "node" && unq(attrs["name"]) == "" {
+				return nil, fmt.Errorf("no id or name in %q", ln)
+			}
+			for _, k := range []string{"name", "parent", "from", "to", "path", "signal", "method"} {
+				if v, ok := attrs[k]; ok && (v == "" || v[0] != '"') {
+					return nil, fmt.Errorf("%s is no text in %q", k, ln)
+				}
+			}
 			cur.gap = i+1 < len(lines) && strings.TrimSpace(lines[i+1]) == ""
+			if cur.kind == "node" && strings.HasPrefix(cur.key, "node#") {
+				// Copied by hand, with its id: then only the place tells who is who.
+				if x := byID[cur.key]; x == nil {
+					byID[cur.key] = cur
+				} else {
+					cur.key = "node:" + nodePath(cur)
+					if k := "node:" + nodePath(x); strings.HasPrefix(x.key, "node#") && !seen[k] {
+						x.key = k
+						seen[k] = true
+					}
+				}
+			}
 			if seen[cur.key] {
 				return nil, fmt.Errorf("duplicate section %s", cur.key)
 			}
@@ -179,27 +248,30 @@ func parse(src string) (*doc, error) {
 			d.secs = append(d.secs, cur)
 			continue
 		}
-		eq := strings.IndexByte(ln, '=')
-		if eq < 0 {
+		eq := keyEnd(ln)
+		if eq < 0 || strings.TrimSpace(ln[:eq]) == "" {
 			return nil, fmt.Errorf("unexpected line %q", t)
 		}
-		p := prop{key: strings.TrimSpace(ln[:eq]), lhs: ln[:eq], raw: ln[eq+1:]}
+		p := prop{key: strings.TrimSpace(ln[:eq]), raw: strings.TrimLeft(ln[eq+1:], " \t")}
+		p.lhs = ln[:len(ln)-len(p.raw)]
 		var dp depth
 		dp.feed(p.raw)
+		from := i
 		for dp.open() && i+1 < len(lines) {
 			i++
-			p.raw += "\n" + lines[i]
 			dp.feed("\n" + lines[i])
 		}
+		if i > from {
+			p.raw += "\n" + strings.Join(lines[from+1:i+1], "\n")
+		}
+		p.raw = strings.TrimRight(p.raw, " \t\r")
 		if dp.open() {
 			return nil, fmt.Errorf("value of %q never ends", p.key)
 		}
-		for _, q := range cur.props {
-			if q.key == p.key {
-				return nil, fmt.Errorf("%s is set twice in %s", p.key, cur.key)
-			}
+		if hasProp(cur, p.key) {
+			return nil, fmt.Errorf("%s is set twice in %s", p.key, cur.key)
 		}
-		cur.props = append(cur.props, p)
+		cur.add(p)
 	}
 	return d, nil
 }
@@ -244,13 +316,33 @@ func nodePath(s *section) string {
 	return unq(parent) + "/" + name
 }
 
+func (s *section) add(p prop) {
+	if s.at == nil {
+		s.at = map[string]int{}
+	}
+	s.at[p.key] = len(s.props)
+	s.props = append(s.props, p)
+}
+
 func (s *section) get(k string) (string, bool) {
+	if len(s.at) == len(s.props) {
+		if i, ok := s.at[k]; ok {
+			return s.props[i].raw, true
+		}
+		return "", false
+	}
 	for _, p := range s.props {
 		if p.key == k {
 			return p.raw, true
 		}
 	}
 	return "", false
+}
+
+func (s *section) clone() *section {
+	c := *s
+	c.props = append([]prop{}, s.props...)
+	return &c
 }
 
 func (s *section) same(o *section) bool {
@@ -271,6 +363,17 @@ func (d *doc) index() map[string]*section {
 		m[s.key] = s
 	}
 	return m
+}
+
+func (d *doc) twice() string {
+	seen := map[string]bool{}
+	for _, s := range d.secs {
+		if seen[s.key] {
+			return s.key
+		}
+		seen[s.key] = true
+	}
+	return ""
 }
 
 // Conflict explains what could not be combined, in words an agent can use.
@@ -327,13 +430,13 @@ func mergeSection(b, o, t *section, c *Conflict) *section {
 			ov, ho := o.attrs[k]
 			tv, ht := t.attrs[k]
 			v, keep, ok := pick(bv, ov, tv, hb, ho, ht)
-			if !ok && k == "groups" {
+			if !ok && (k == "groups" || k == "node_paths") {
 				if v, ok = mergeSet(bv, ov, tv); ok {
-					keep = v != "[]"
+					keep = v != "[]" && v != "PackedStringArray()"
 				}
 			}
 			if !ok {
-				if k == "load_steps" || k == "format" || k == "index" {
+				if (k == "load_steps" || k == "format" || k == "index") && isNumber(ov) && isNumber(tv) {
 					v, keep = ov, ho
 					if n1, _ := strconv.Atoi(unq(ov)); ht {
 						if n2, _ := strconv.Atoi(unq(tv)); n2 > n1 || !ho {
@@ -352,22 +455,15 @@ func mergeSection(b, o, t *section, c *Conflict) *section {
 		}
 		out.header = h + "]"
 	}
-	var order []string
-	for _, p := range t.props {
-		order = append(order, p.key)
+	order := frame(propKeys(t), propKeys(o), nil)
+	if o.kind == "autoload" && b != nil { // they start in this order
+		var ok bool
+		if order, ok = arrange(order, propKeys(b), propKeys(o), propKeys(t)); !ok {
+			c.Reasons = append(c.Reasons, "both sides changed the order of the autoloads")
+		}
 	}
-	for i, p := range o.props {
-		if has(order, p.key) {
-			continue
-		}
-		at := len(order) // keep it after the property it followed on our side
-		for j := i - 1; j >= 0; j-- {
-			if x := indexOf(order, o.props[j].key); x >= 0 {
-				at = x + 1
-				break
-			}
-		}
-		order = append(order[:at], append([]string{p.key}, order[at:]...)...)
+	if b != nil {
+		c.Reasons = append(c.Reasons, entangled(b, o, t)...)
 	}
 	for _, k := range order {
 		bv, hb := eb.get(k)
@@ -380,7 +476,7 @@ func mergeSection(b, o, t *section, c *Conflict) *section {
 		}
 		if !ok && k == "tile_map_data" {
 			if m, why, known := mergeTiles(bv, ov, tv); known {
-				if v, keep, ok = ov[:len(ov)-len(strings.TrimLeft(ov, " "))]+m, true, true; why != "" {
+				if v, keep, ok = m, true, true; why != "" {
 					c.Reasons = append(c.Reasons, label(o)+": "+why)
 				}
 			}
@@ -390,7 +486,7 @@ func mergeSection(b, o, t *section, c *Conflict) *section {
 			v, keep = tv, ht
 		}
 		if keep {
-			out.props = append(out.props, prop{k, lhsOf(k, o, t), v, strings.HasPrefix(k, ";")})
+			out.add(prop{k, lhsOf(k, o, t), v, strings.HasPrefix(k, ";")})
 		}
 	}
 	return out
@@ -398,10 +494,8 @@ func mergeSection(b, o, t *section, c *Conflict) *section {
 
 func lhsOf(k string, ss ...*section) string {
 	for _, s := range ss {
-		for _, p := range s.props {
-			if p.key == k {
-				return p.lhs
-			}
+		if i, ok := s.at[k]; ok {
+			return s.props[i].lhs
 		}
 	}
 	return k
@@ -466,6 +560,7 @@ func alignIDs(docs ...*doc) {
 			if s.kind == "node" && strings.HasPrefix(s.key, "node:") {
 				if k := byPath[nodePath(s)]; k != "" && !used[k] {
 					s.key = k
+					used[k] = true
 				}
 			}
 		}
@@ -515,12 +610,23 @@ func Merge(base, ours, theirs string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("theirs: %w", err)
 	}
+	switch { // nothing to combine
+	case base == ours || ours == theirs:
+		return theirs, nil
+	case base == theirs:
+		return ours, nil
+	}
+	windows := crlf(ours) && crlf(theirs)
+	shareIDs(b, o, t)
 	alignIDs(b, o, t)
 	settleIDs(b, o, t)
 	pl := &places{num: map[string]int{}}
-	b.hide(pl)
-	o.hide(pl)
-	t.hide(pl)
+	hideAll(pl, b, o, t)
+	for _, d := range []*doc{b, o, t} {
+		if k := d.twice(); k != "" { // merging one over the other would lose it
+			return "", fmt.Errorf("two sections mean the same: %s", pl.words(k))
+		}
+	}
 	bi, oi, ti := b.index(), o.index(), t.index()
 	c := &Conflict{}
 	defer func() {
@@ -536,18 +642,18 @@ func Merge(base, ours, theirs string) (string, error) {
 			res[k] = mergeSection(bs, os, ts, c)
 		case os == nil && ts == nil:
 		case bs == nil && os != nil:
-			res[k] = os
+			res[k] = os.clone()
 		case bs == nil:
-			res[k] = ts
+			res[k] = ts.clone()
 		case os == nil: // we deleted it
 			if !bs.same(ts) {
 				c.Reasons = append(c.Reasons, label(ts)+": deleted on one side, changed on the other")
-				res[k] = ts
+				res[k] = ts.clone()
 			}
 		default: // they deleted it
 			if !bs.same(os) {
 				c.Reasons = append(c.Reasons, label(os)+": changed on one side, deleted on the other")
-				res[k] = os
+				res[k] = os.clone()
 			}
 		}
 	}
@@ -558,56 +664,61 @@ func Merge(base, ours, theirs string) (string, error) {
 	}
 	// Their order is the frame; our own sections go right after the section
 	// they followed on our side.
-	var order []string
-	for _, s := range t.secs {
-		order = append(order, s.key)
-	}
-	for i, s := range o.secs {
-		if has(order, s.key) {
-			continue
-		}
-		at := len(order)
-		for j := i - 1; j >= 0; j-- {
-			if x := indexOf(order, o.secs[j].key); x >= 0 {
-				at = x + 1
-				if bi[s.key] == nil { // a new one: also after their new siblings
-					for at < len(order) && bi[order[at]] == nil && ti[order[at]] != nil && oi[order[at]] == nil && ti[order[at]].kind == s.kind {
-						at++
-					}
-				}
-				break
-			}
-		}
-		order = append(order[:at], append([]string{s.key}, order[at:]...)...)
-	}
+	order := frame(secKeys(t), secKeys(o), func(k, next string) bool {
+		return bi[k] == nil && bi[next] == nil && ti[next] != nil && oi[next] == nil && ti[next].kind == oi[k].kind
+	})
 	for _, k := range order {
 		resolve(k)
 	}
 	out := &doc{comments: t.comments}
+	if strings.Join(b.comments, "\n") == strings.Join(t.comments, "\n") {
+		out.comments = o.comments
+	}
 	for _, k := range order {
 		if s := res[k]; s != nil {
 			out.secs = append(out.secs, s)
 		}
 	}
-	out.show(pl, c)
-	out.check(c)
+	if !sameType(b, o) && !sameBody(b, t) || !sameType(b, t) && !sameBody(b, o) {
+		c.Reasons = append(c.Reasons, "one side made it another type of resource, the other changed its content")
+	}
+	out.siblings(b, o, t, c)
+	out.show(pl, b, o, t, c)
+	out.closed(pl, b, o, t, c)
+	out.sortKinds(o, t)
+	out.sortUses(c)
+	out.check(c, b, o, t)
 	if len(c.Reasons) > 0 {
 		return "", c
 	}
 	out.fixLoadSteps()
-	return out.String(), nil
+	text := out.String()
+	if _, err := parse(text); err != nil { // must not happen: better no merge than a bad one
+		return "", fmt.Errorf("the merged file would be broken: %w", err)
+	}
+	if windows {
+		text = strings.ReplaceAll(text, "\n", "\r\n")
+	}
+	return text, nil
 }
 
-var refRe = regexp.MustCompile(`(ExtResource|SubResource)\(\s*"?([^")]+)"?\s*\)`)
-
 // check refuses results that Godot could not open or would silently change.
-func (d *doc) check(c *Conflict) {
+func (d *doc) check(c *Conflict, b, o, t *doc) {
 	paths := map[string]bool{}
-	ids := map[string]bool{}
-	for _, s := range d.secs {
-		if s.kind == "ext_resource" || s.kind == "sub_resource" {
-			ids[s.kind+unq(s.attrs["id"])] = true
+	ids, known := map[string]bool{}, map[string]bool{}
+	for _, x := range []*doc{d, b, o, t} {
+		for _, s := range x.secs {
+			if s.kind == "ext_resource" || s.kind == "sub_resource" {
+				k := s.kind + unq(s.attrs["id"])
+				known[k] = true
+				if x == d {
+					ids[k] = true
+				}
+			}
 		}
+	}
+	if twice := d.uniqueNames(); twice != "" && o.uniqueNames() == "" && t.uniqueNames() == "" {
+		c.Reasons = append(c.Reasons, "both sides have a node with the unique name %"+twice)
 	}
 	for _, s := range d.secs {
 		if s.kind != "node" {
@@ -625,15 +736,14 @@ func (d *doc) check(c *Conflict) {
 			texts = append(texts, p.raw)
 		}
 		for _, t := range texts {
-			for _, m := range refRe.FindAllStringSubmatch(t, -1) {
-				k := "ext_resource"
-				if m[1] == "SubResource" {
-					k = "sub_resource"
+			calls(t, func(fn, id string) (string, bool) {
+				k := resourceKind[fn]
+				// What nobody has was broken before and is not for this merge.
+				if k != "" && !ids[k+id] && known[k+id] {
+					c.Reasons = append(c.Reasons, fmt.Sprintf("%s uses %s %s, which the other side removed", label(s), k, id))
 				}
-				if !ids[k+m[2]] {
-					c.Reasons = append(c.Reasons, fmt.Sprintf("%s uses %s %s, which the other side removed", label(s), k, m[2]))
-				}
-			}
+				return "", false
+			})
 		}
 	}
 }
@@ -679,7 +789,7 @@ func (d *doc) String() string {
 				b.WriteString(p.lhs + "\n")
 				continue
 			}
-			b.WriteString(p.lhs + "=" + p.raw + "\n")
+			b.WriteString(p.lhs + p.raw + "\n")
 		}
 	}
 	return b.String()

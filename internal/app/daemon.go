@@ -12,8 +12,11 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -34,6 +37,7 @@ type Daemon struct {
 	once sync.Once
 
 	syncNow chan chan engine.Result
+	streams atomic.Int64 // open dashboards
 
 	mu      sync.Mutex
 	state   engine.State
@@ -48,9 +52,15 @@ type Daemon struct {
 	wat     time.Time
 	checkOK *bool
 	checkMu sync.Mutex
+	packing sync.Mutex
 	history []engine.Entry
 	histAt  string // the HEAD it was read from
-	godot   string // folder of the Godot project, relative; "-" when none
+	addrMu  sync.Mutex
+	addr    string
+	addrAt  time.Time
+	godot   string               // folder of the Godot project, relative; "-" when none
+	waits   map[string]time.Time // files that wait for an unsaved editor, only used by the loop
+	running inEditor             // scripts that run inside of Godot
 }
 
 // lockRepo makes sure there is one background process per project.
@@ -68,20 +78,48 @@ func lockRepo(r *gitx.Repo) (*os.File, error) {
 
 var errAlreadyRunning = errors.New("jam is already running for this project")
 
+// lockDaemon is a little patient: somebody may only be looking whether the
+// lock is free.
+func lockDaemon(r *gitx.Repo) (*os.File, error) {
+	for i := 0; ; i++ {
+		f, err := lockRepo(r)
+		if err == nil || i >= 20 {
+			return f, err
+		}
+		if _, ok := client(r); ok {
+			return nil, err // it really runs
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 func newDaemon(r *gitx.Repo) (*Daemon, error) {
 	cfg, err := loadConfig(r)
 	if err != nil {
 		return nil, err
 	}
-	d := &Daemon{repo: r, cfg: cfg, stop: make(chan struct{}), syncNow: make(chan chan engine.Result, 16)}
-	if d.lock, err = lockRepo(r); err != nil {
+	d := &Daemon{repo: r, cfg: cfg, stop: make(chan struct{}), waits: map[string]time.Time{}, syncNow: make(chan chan engine.Result, 16)}
+	if d.lock, err = lockDaemon(r); err != nil {
 		return nil, err
+	}
+	if now, err := loadConfig(r); err == nil && !now.Auto {
+		d.lock.Close()
+		return nil, errors.New("jam was stopped meanwhile")
+	}
+	_ = os.Remove(runningFile(r)) // left over after a crash
+	if old, _ := filepath.Glob(filepath.Join(r.JamDir, ".*.jam-*")); len(old) > 0 {
+		for _, f := range old {
+			_ = os.Remove(f)
+		}
 	}
 	if d.hub, err = hub.New(filepath.Join(r.JamDir, "hub.json"), r.Root, cfg.PeerID, cfg.Human); err != nil {
 		return nil, err
 	}
+	if b, err := r.Run("cat-file", "blob", "refs/jam/self:state.json"); err == nil {
+		d.hub.Recover([]byte(b))
+	}
 	d.hub.SetBranch(cfg.Branch)
-	if d.eng, err = engine.New(r, engine.Config{Branch: cfg.Branch, Remote: cfg.Remote, Human: cfg.Human, PeerID: cfg.PeerID, AllowSecrets: cfg.AllowSecrets}, d.hub); err != nil {
+	if d.eng, err = engine.New(r, engine.Config{Branch: cfg.Branch, Remote: cfg.Remote, Human: cfg.Human, PeerID: cfg.PeerID, AllowSecrets: cfg.AllowSecrets, Quiet: quiet}, host{d.hub, d}); err != nil {
 		return nil, err
 	}
 	d.state = d.eng.Snapshot()
@@ -107,26 +145,79 @@ func runDaemon(r *gitx.Repo) error {
 		d.cfg.Port = port
 		_ = d.cfg.save(r)
 	}
-	d.run = Running{PID: os.Getpid(), Port: port, Token: randomID(16), Version: Version, Root: r.Root}
-	srv := &http.Server{Handler: d.routes(), ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = srv.Serve(ln) }()
-	b, _ := json.Marshal(d.run)
-	if err := engine.WriteAtomic(runningFile(r), b, 0o600); err != nil {
+	d.run = Running{PID: os.Getpid(), Port: port, Token: randomID(16), Version: Version, Root: r.Root, Proof: true}
+	srv := &http.Server{Handler: d.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
+	go func() { _ = srv.Serve(fewConns{ln, new(atomic.Int64)}) }()
+	if err := d.writeRun(); err != nil {
 		return err
 	}
-	defer os.Remove(runningFile(r))
+	defer d.removeRun()
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	signal.Ignore(syscall.SIGHUP)
 	go func() { <-sig; d.quit() }()
 	log.Printf("jam %s started for %s on port %d", Version, r.Root, port)
-	d.loop()
+	for !d.tryLoop() {
+		select {
+		case <-d.stop:
+		case <-time.After(5 * time.Second):
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
 	_ = srv.Close()
 	log.Print("jam stopped")
 	return nil
+}
+
+func (d *Daemon) writeRun() error {
+	b, _ := json.Marshal(d.run)
+	return engine.WriteAtomic(runningFile(d.repo), b, 0o600)
+}
+
+func (d *Daemon) removeRun() {
+	if x, ok := loadRunning(d.repo); ok && x.PID == d.run.PID {
+		_ = os.Remove(runningFile(d.repo))
+	}
+}
+
+// tidy looks after jam's own files now and then.
+func (d *Daemon) tidy() {
+	if x, ok := loadRunning(d.repo); !ok || x.PID != d.run.PID { // without it nobody finds us
+		if err := d.writeRun(); err != nil {
+			log.Print(err)
+		}
+	}
+	f := logFile(d.repo)
+	if fi, err := os.Stat(f); err == nil && fi.Size() > 2<<20 {
+		if b, err := os.ReadFile(f); err == nil && os.WriteFile(f+".old", b, 0o600) == nil {
+			_ = os.Truncate(f, 0) // everybody appends to it, so it can stay open
+		}
+	}
+}
+
+func (d *Daemon) pack() {
+	if !d.packing.TryLock() {
+		return
+	}
+	defer d.packing.Unlock()
+	if err := d.eng.Tidy(); err != nil {
+		log.Printf("could not tidy up: %v", err)
+	}
+}
+
+// tryLoop reports false if something went wrong inside jam. Sync is too
+// important to be off until somebody notices.
+func (d *Daemon) tryLoop() (done bool) {
+	defer func() {
+		if x := recover(); x != nil {
+			log.Printf("internal error: %v\n%s", x, debug.Stack())
+			done = false
+		}
+	}()
+	d.loop()
+	return true
 }
 
 func listen(want int) (net.Listener, error) {
@@ -144,6 +235,7 @@ func listen(want int) (net.Listener, error) {
 const (
 	tick      = 250 * time.Millisecond
 	settle    = 700 * time.Millisecond
+	quiet     = 500 * time.Millisecond // a file rests this long before it is shared
 	maxSettle = 8 * time.Second
 )
 
@@ -158,20 +250,62 @@ func (d *Daemon) pollEvery() time.Duration {
 	return 3 * time.Second
 }
 
+// awaitEditor gives a Godot that is already open the time to say what is
+// unsaved there, before the first changes from others are written.
+func (d *Daemon) awaitEditor() {
+	d.mu.Lock()
+	d.godot = findGodot(d.repo.Root)
+	d.mu.Unlock()
+	open := false
+	for _, g := range findGodots(d.repo.Root) {
+		dir := filepath.Join(d.repo.Root, g)
+		_, cache := os.Stat(filepath.Join(dir, ".godot", "editor")) // Godot was used here
+		_, plugin := os.Stat(filepath.Join(dir, "addons", "jam", "plugin.cfg"))
+		open = open || cache == nil && plugin == nil
+	}
+	if !open || !d.cfg.Godot {
+		return
+	}
+	end := time.After(editorCalls)
+	t := time.NewTicker(50 * time.Millisecond)
+	defer t.Stop()
+	for !d.hub.EditorCalled() {
+		select {
+		case <-end:
+			return
+		case <-d.stop:
+			return
+		case <-t.C:
+		}
+	}
+}
+
+const editorCalls = 2500 * time.Millisecond // the plugin calls every second
+
 func (d *Daemon) loop() {
 	poll := d.pollEvery()
 	var sig uint64
-	var since, changed, nextNet, lastWork, nextGodot, nextLook time.Time
+	var since, changed, nextNet, lastWork, nextGodot, nextLook, nextGrow, nextTidy, nextPack, saidAt time.Time
+	said := ""
+	d.awaitEditor()
 	lastWork = time.Now()
 	fails := 0
-	first := true
+	first, begun := true, time.Now()
+	home, _ := os.Stat(d.repo.GitDir)
+	here := func() bool {
+		at, err := os.Stat(d.repo.GitDir)
+		return err == nil && os.SameFile(home, at)
+	}
+	var gone time.Time
 	t := time.NewTicker(tick)
 	defer t.Stop()
 	for {
 		var waiters []chan engine.Result
 		select {
 		case <-d.stop:
-			d.goodbye()
+			if here() {
+				d.goodbye()
+			}
 			return
 		case c := <-d.syncNow:
 			waiters = append(waiters, c)
@@ -187,6 +321,30 @@ func (d *Daemon) loop() {
 			}
 		}
 		now := time.Now()
+		// The project was moved, its disk is gone, or another one is in its
+		// place. This process must not touch what it does not know.
+		if !here() {
+			if gone.IsZero() {
+				gone = now
+			}
+			for _, w := range waiters {
+				w <- engine.Result{State: "error", Text: "the project folder is not there any more. If it was moved, run jam in its new place"}
+			}
+			if now.Sub(gone) > 10*time.Second {
+				log.Printf("%s is gone", d.repo.Root)
+				d.quit()
+			}
+			continue
+		}
+		gone = time.Time{}
+		if now.After(nextTidy) {
+			nextTidy = now.Add(2 * time.Second)
+			d.tidy()
+			if now.After(nextPack) {
+				nextPack = now.Add(20 * time.Minute)
+				go d.pack()
+			}
+		}
 		if d.cfg.Godot && now.After(nextGodot) {
 			nextGodot = now.Add(20 * time.Second)
 			if msg := ensureGodot(d.repo.Root); msg != "" {
@@ -194,7 +352,11 @@ func (d *Daemon) loop() {
 			}
 			d.mu.Lock()
 			d.godot = findGodot(d.repo.Root)
+			sub := d.godot
 			d.mu.Unlock()
+			if now.Sub(begun) > 40*time.Second && sub != "-" && !d.hub.EditorOpen() && noPlugin(d.repo.Root, sub, false) == "" {
+				go d.deafEditor(sub)
+			}
 		}
 		if now.Before(nextLook) && len(waiters) == 0 {
 			continue
@@ -203,9 +365,9 @@ func (d *Daemon) loop() {
 		// Looking through a big project costs time: do it less often then, and
 		// less often when nothing has happened for a while.
 		took := time.Since(now)
-		pause := 8 * took
+		pause := 15 * took
 		if now.Sub(lastWork) > 2*time.Minute {
-			pause = max(pause, time.Second)
+			pause = max(30*took, time.Second)
 		}
 		nextLook = now.Add(min(pause, 4*time.Second))
 		if sc.Sig != sig {
@@ -240,17 +402,20 @@ func (d *Daemon) loop() {
 		if send {
 			d.eng.SetPeerState(body)
 		}
-		unheld := d.unheld() || d.eng.Growing() && now.Sub(changed) > 3*time.Second && now.Sub(changed) < 10*time.Second
+		unheld := d.unheld() || d.eng.Growing() && now.After(nextGrow)
 		if !first && !localDue && !send && !unheld && len(waiters) == 0 && now.Before(nextNet) {
-			_ = d.hub.Save()
+			_ = d.hub.SaveSoon()
 			continue
 		}
 		net := true
 		if fails > 0 && now.Before(nextNet) && len(waiters) == 0 {
 			net = false // offline: keep recording locally, but do not hammer the network
 		}
+		if len(waiters) > 0 {
+			d.eng.Settle(2 * time.Second)
+		}
 		res := d.eng.Sync(net)
-		first = false
+		first, nextGrow = false, time.Now().Add(2*time.Second)
 		if localDue || len(waiters) > 0 {
 			// Anything written while this ran shows up as a new signature on
 			// the next tick, including the files the sync itself wrote.
@@ -266,7 +431,10 @@ func (d *Daemon) loop() {
 		case res.State == "error":
 			fails = 0
 			wait = max(poll, 3*time.Second)
-			log.Printf("sync: %s", res.Text)
+			if res.Text != said || now.Sub(saidAt) > 10*time.Minute {
+				said, saidAt = res.Text, now
+				log.Printf("sync: %s", res.Text)
+			}
 		default:
 			fails = 0
 			if now.Sub(lastWork) > 10*time.Minute {
@@ -301,7 +469,8 @@ func (d *Daemon) wakeCodex(z hub.Sleeper) {
 	if z.Waker.Home != "" {
 		c.Env = append(c.Env, "CODEX_HOME="+z.Waker.Home)
 	}
-	if out, err := c.CombinedOutput(); err != nil {
+	c.WaitDelay = 2 * time.Second // it may leave something behind that keeps the pipe
+	if out, err := c.CombinedOutput(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		log.Printf("could not wake %s: %v: %s", z.Name, err, strings.TrimSpace(string(out)))
 		return
 	}
@@ -316,8 +485,11 @@ func (d *Daemon) unheld() bool {
 	if len(held) == 0 {
 		return false
 	}
-	un := d.hub.Unsaved()
+	un := host{d.hub, d}.Unsaved()
 	for p, h := range held {
+		if h.For != "" {
+			p = h.For
+		}
 		if h.Reason == engine.ReasonUnsaved && !un[p] {
 			return true
 		}
@@ -325,11 +497,42 @@ func (d *Daemon) unheld() bool {
 	return false
 }
 
+const waitLong = 10 * time.Minute
+
+// overdue lists files whose new version has waited for long because somebody
+// here has unsaved changes in them. since remembers when each wait began.
+func overdue(held map[string]engine.Held, since map[string]time.Time, now time.Time) []string {
+	for p := range since {
+		if held[p].Reason != engine.ReasonUnsaved {
+			delete(since, p)
+		}
+	}
+	var out []string
+	for p, h := range held {
+		if h.Reason != engine.ReasonUnsaved || h.For != "" {
+			continue // what waits For a scene is said together with that scene
+		}
+		if since[p].IsZero() {
+			since[p] = now
+		}
+		if now.Sub(since[p]) >= waitLong {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (d *Daemon) after(res engine.Result) {
 	refs, news := d.eng.PeerStates(d.hub.KnownRefs())
 	d.hub.Receive(refs, news)
 	st := d.eng.Snapshot()
 	d.hub.SyncConflicts(st.Conflicts)
+	for _, p := range overdue(st.Held, d.waits, time.Now()) {
+		if d.hub.Once("waits:"+p, time.Hour) {
+			d.hub.Warn("waits", fmt.Sprintf("Others changed %s, but it is open in Godot with unsaved changes here, so their version has been waiting for %d minutes. Please ask your human to save it (Ctrl+S / Cmd+S); jam then combines both.", p, int(waitLong.Minutes())))
+		}
+	}
 	if at := d.repo.Rev("HEAD"); at != "" && at != d.histAt {
 		es := d.eng.Recent(120)
 		d.mu.Lock()
@@ -354,7 +557,7 @@ func (d *Daemon) after(res engine.Result) {
 	if moved || res.Pulled > 0 || res.Pushed {
 		d.hub.Poke()
 	}
-	if err := d.hub.Save(); err != nil {
+	if err := d.hub.SaveSoon(); err != nil {
 		log.Printf("could not save: %v", err)
 	}
 	if res.Pulled > 0 && d.cfg.Check != "" {
@@ -368,7 +571,7 @@ func (d *Daemon) goodbye() {
 		d.eng.SetPeerState(b)
 	}
 	done := make(chan bool)
-	go func() { d.eng.Sync(true); close(done) }()
+	go func() { d.eng.Settle(2 * time.Second); d.eng.Sync(true); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(20 * time.Second):
@@ -408,16 +611,22 @@ func (d *Daemon) runCheck() {
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var out strings.Builder
 	c.Stdout, c.Stderr = &out, &out
+	c.WaitDelay = 2 * time.Second // the same for a program it left running
 	if err := c.Start(); err != nil {
 		return
 	}
+	defer func() { _ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }()
 	fin := make(chan error, 1)
 	go func() { fin <- c.Wait() }()
 	var err error
 	select {
 	case err = <-fin:
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil
+		}
 	case <-ctx.Done():
 		_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+		<-fin
 		err = errors.New("it did not finish within 5 minutes")
 	}
 	ok := err == nil

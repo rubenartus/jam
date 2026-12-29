@@ -52,7 +52,7 @@ func loadConfig(r *gitx.Repo) (Config, error) {
 
 func (c Config) save(r *gitx.Repo) error {
 	b, _ := json.MarshalIndent(c, "", "  ")
-	return engine.WriteAtomic(configFile(r), append(b, '\n'), 0o600)
+	return engine.WriteDurable(configFile(r), append(b, '\n'), 0o600)
 }
 
 func randomID(n int) string {
@@ -70,6 +70,7 @@ type Running struct {
 	Token   string `json:"token"`
 	Version string `json:"version"`
 	Root    string `json:"root"`
+	Proof   bool   `json:"proof,omitempty"` // it can prove who it is, see prove
 }
 
 func runningFile(r *gitx.Repo) string { return filepath.Join(r.JamDir, "daemon.json") }

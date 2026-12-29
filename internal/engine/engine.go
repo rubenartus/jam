@@ -11,16 +11,19 @@ package engine
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"jam/internal/gitx"
 )
@@ -28,6 +31,7 @@ import (
 const (
 	ReasonConflict = "conflict"
 	ReasonUnsaved  = "unsaved"
+	ReasonOwn      = "own"   // this computer keeps a version of its own, by choice
 	ReasonLocal    = "local" // not shared from here at the moment, such as a file that got too big
 )
 
@@ -36,6 +40,8 @@ type Held struct {
 	Base     side   `json:"base"` // what the file on disk was derived from
 	Conflict string `json:"conflict,omitempty"`
 	Shared   *side  `json:"shared,omitempty"` // what everybody else has at this path
+	For      string `json:"for,omitempty"`    // an unsaved scene that needs this file, which the others removed
+	Twin     string `json:"twin,omitempty"`   // this disk has room for only one of the two names, and this is the other
 }
 
 func (s side) MarshalJSON() ([]byte, error) { return json.Marshal([2]string{s.Mode, s.ID}) }
@@ -64,6 +70,8 @@ type Conflict struct {
 	OursBy     Author `json:"oursBy"`
 	TheirsBy   Author `json:"theirsBy"`
 	Refreshed  int    `json:"refreshed,omitempty"`
+	Runs       bool   `json:"runs,omitempty"`     // the file can start programs by itself
+	Unshared   bool   `json:"unshared,omitempty"` // ours was never shared
 }
 
 type Incoming struct {
@@ -92,6 +100,8 @@ type Host interface {
 	EditorHolds(path string, gen, at int64) bool
 	// AgentWrote says whether an agent, not the editor, wrote this file.
 	AgentWrote(path string) bool
+	// Writer says who wrote what is on disk at this path now.
+	Writer(path string) Writer
 }
 
 type State struct {
@@ -106,6 +116,54 @@ type State struct {
 	PauseText  string               `json:"pauseText,omitempty"`
 }
 
+// Names on Linux are bytes and need not be valid text, but JSON only holds
+// text. Such a name is written down as bytes.
+func nameOut(p string) string {
+	if utf8.ValidString(p) {
+		return p
+	}
+	return "\x00" + hex.EncodeToString([]byte(p))
+}
+
+func nameIn(p string) string {
+	if strings.HasPrefix(p, "\x00") {
+		if b, err := hex.DecodeString(p[1:]); err == nil {
+			return string(b)
+		}
+	}
+	return p
+}
+
+func (s State) names(f func(string) string) State {
+	held, behind, confs := map[string]Held{}, map[string][]Step{}, map[string]*Conflict{}
+	for p, h := range s.Held {
+		h.Twin = f(h.Twin)
+		held[f(p)] = h
+	}
+	for p, b := range s.Behind {
+		behind[f(p)] = b
+	}
+	for id, c := range s.Conflicts {
+		if c != nil {
+			x := *c
+			x.Path = f(x.Path)
+			confs[id] = &x
+		}
+	}
+	s.Held, s.Behind, s.Conflicts = held, behind, confs
+	return s
+}
+
+type stateJSON State
+
+func (s State) MarshalJSON() ([]byte, error) { return json.Marshal(stateJSON(s.names(nameOut))) }
+func (s *State) UnmarshalJSON(b []byte) error {
+	var x stateJSON
+	err := json.Unmarshal(b, &x)
+	*s = State(x).names(nameIn)
+	return err
+}
+
 type Config struct {
 	Branch       string
 	Remote       string // "" for local only
@@ -113,6 +171,7 @@ type Config struct {
 	PeerID       string
 	MaxFile      int64
 	AllowSecrets bool
+	Quiet        time.Duration // how long a file must rest before it is shared
 }
 
 type Engine struct {
@@ -125,9 +184,18 @@ type Engine struct {
 	warn  map[string]bool
 
 	hexLen   int
+	unshared bool // the user's own index is behind the branch
+	locks    map[string]seenLock
 	healed   time.Time
+	tidyMu   sync.Mutex
+	tidied   time.Time
 	left     map[string]string // paths and folders not shared from here, with why
 	growing  bool              // a big file is still being written
+	fresh    map[string]anonymous
+	own      map[string]stamp // files as jam itself wrote them
+	notedMu  sync.Mutex
+	noted    map[string]agentNote // what agents wrote, stored the moment they said so
+	others   map[string]stamp     // files not written by the editor, as they were then
 	lfsAt    string
 	lfs      bool
 	scanMu   sync.Mutex
@@ -135,6 +203,17 @@ type Engine struct {
 	ignoreAt time.Time
 	ignSig   string
 	icase    bool
+	seen     map[string]seen
+	restless map[string]bool // young files in the last commit
+	sly      map[string]bool // changed behind git's back
+	twinsAt  string
+	pass     int
+	lfsReady bool
+	lfsAsked time.Time
+
+	alone     bool      // no git of an earlier jam is at work any more
+	busySince time.Time // since when begin has been waiting for that
+	trusted   bool      // the index was made by this process
 
 	allowDeletes  bool
 	acceptRemote  bool
@@ -152,7 +231,8 @@ func New(r *gitx.Repo, c Config, h Host) (*Engine, error) {
 	if c.MaxFile == 0 {
 		c.MaxFile = 95 << 20
 	}
-	e := &Engine{R: r, C: c, H: h, warn: map[string]bool{}, hexLen: 40}
+	r.Busy = filepath.Join(r.JamDir, "busy")
+	e := &Engine{R: r, C: c, H: h, warn: map[string]bool{}, hexLen: 40, seen: map[string]seen{}, sly: map[string]bool{}}
 	if r.Config("extensions.objectformat") == "sha256" {
 		e.hexLen = 64
 	}
@@ -169,10 +249,14 @@ func New(r *gitx.Repo, c Config, h Host) (*Engine, error) {
 				e.st = State{}
 			}
 			e.st.Forgot = true
+			e.st.Gen = time.Now().UnixMilli() // numbers an editor has acknowledged must not come again
 			_ = e.save()
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err // too many open files, a sick disk: these notes are not lost
 	} else if exists(e.stateFile() + ".prev") {
 		e.st.Forgot = true
+		e.st.Gen = time.Now().UnixMilli()
 	}
 	if e.st.Held == nil {
 		e.st.Held = map[string]Held{}
@@ -187,7 +271,10 @@ func New(r *gitx.Repo, c Config, h Host) (*Engine, error) {
 // project's own .gitignore says.
 func (e *Engine) neverShare() error {
 	f := filepath.Join(e.R.CommonDir(), "info", "exclude")
-	b, _ := os.ReadFile(f)
+	b, err := os.ReadFile(f)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err // or what the user keeps private would be written over, and shared
+	}
 	s := string(b)
 	add := ""
 	for _, p := range []string{"/.jam/local/", ".DS_Store", ".*.jam-*", ".godot/"} {
@@ -218,7 +305,7 @@ func (e *Engine) save() error {
 		if e.saved != nil {
 			_ = WriteAtomic(e.stateFile()+".prev", e.saved, 0o644)
 		}
-		if err := writeAtomic(e.stateFile(), b, 0o644, true); err != nil {
+		if err := WriteDurable(e.stateFile(), b, 0o644); err != nil {
 			return err
 		}
 		e.saved = b
@@ -226,7 +313,13 @@ func (e *Engine) save() error {
 	return nil
 }
 
+// WriteDurable is WriteAtomic for what must still be there after a power failure.
+func WriteDurable(p string, b []byte, mode os.FileMode) error { return writeAtomic(p, b, mode, true) }
+
 func WriteAtomic(p string, b []byte, mode os.FileMode) error { return writeAtomic(p, b, mode, false) }
+
+// step lets tests stop the program between the parts of a file write.
+var step = func(what string) {}
 
 func writeAtomic(p string, b []byte, mode os.FileMode, sync bool) error {
 	f, err := os.CreateTemp(filepath.Dir(p), "."+filepath.Base(p)+".jam-*")
@@ -236,7 +329,9 @@ func writeAtomic(p string, b []byte, mode os.FileMode, sync bool) error {
 	tmp := f.Name()
 	_, err = f.Write(b)
 	if err == nil && sync {
-		err = f.Sync()
+		if err = f.Sync(); err == nil {
+			flushed(p)
+		}
 	}
 	if e := f.Chmod(mode); err == nil {
 		err = e
@@ -244,9 +339,11 @@ func writeAtomic(p string, b []byte, mode os.FileMode, sync bool) error {
 	if e := f.Close(); err == nil {
 		err = e
 	}
+	step("written")
 	if err == nil {
 		err = os.Rename(tmp, p)
 	}
+	step("renamed")
 	if err != nil {
 		os.Remove(tmp)
 	}
@@ -281,7 +378,10 @@ func (e *Engine) copyState() State {
 	for k, v := range e.st.Held {
 		s.Held[k] = v
 	}
-	s.Behind = nil
+	s.Behind = map[string][]Step{}
+	for k, v := range e.st.Behind {
+		s.Behind[k] = v
+	}
 	s.Conflicts = map[string]*Conflict{}
 	for k, v := range e.st.Conflicts {
 		c := *v
@@ -316,9 +416,40 @@ func (e *Engine) unpause() {
 	}
 }
 
+// begin waits, once after every start, for a git that an earlier jam had
+// started before it was killed. That one may still change files, the branch or
+// the index, and it may have heard only half of what it was told, such as which
+// files to leave out. So its index is not used either: see commit.
+//
+// The wait has an end. Something git had started, such as a filter or a helper
+// that stays in the background, can hold the lock for as long as it lives.
+func (e *Engine) begin() error {
+	for i := 0; !e.alone; i++ {
+		ok, err := e.R.Idle()
+		if err != nil {
+			return err
+		}
+		if e.alone = ok; ok {
+			break
+		}
+		if e.busySince.IsZero() {
+			e.busySince = now()
+		}
+		if now().Sub(e.busySince) > 2*time.Minute {
+			e.alone = true
+			break
+		}
+		if i == 100 {
+			return errors.New("jam was stopped in the middle of its work, and git is still busy with it. Sync goes on by itself when that is done, in two minutes at the latest")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return nil
+}
+
 func (e *Engine) index() string { return filepath.Join(e.R.JamDir, "index") }
 func (e *Engine) idx(args ...string) (string, error) {
-	return e.R.RunOpt(gitx.Opt{Env: []string{"GIT_INDEX_FILE=" + e.index()}, Timeout: 10 * time.Minute}, args...)
+	return e.idxIn(nil, args...)
 }
 func (e *Engine) idxIn(in []byte, args ...string) (string, error) {
 	return e.R.RunOpt(gitx.Opt{Env: []string{"GIT_INDEX_FILE=" + e.index()}, Stdin: in, Timeout: 10 * time.Minute}, args...)
@@ -333,10 +464,15 @@ func (e *Engine) preflight() error {
 	if e.st.Pause == "user" {
 		return errPaused
 	}
-	head, _ := e.R.Line("symbolic-ref", "-q", "HEAD")
+	head, err := e.R.Line("symbolic-ref", "-q", "HEAD")
 	if head != e.branchRef() {
-		if b, err := os.ReadFile(filepath.Join(e.R.GitDir, "HEAD")); head == "" && err == nil && strings.TrimSpace(string(b)) == "ref: "+e.branchRef() && e.healRef() {
-			return nil
+		if b, ferr := os.ReadFile(filepath.Join(e.R.GitDir, "HEAD")); head == "" && ferr == nil && strings.TrimSpace(string(b)) == "ref: "+e.branchRef() {
+			if e.healRef() {
+				return nil
+			}
+			return err // git could not run; the folder is on the right branch
+		} else if err != nil && gitx.Code(err) != 1 && ferr != nil {
+			return ferr // it cannot be read just now, which says nothing about the branch
 		}
 		on := strings.TrimPrefix(head, "refs/heads/")
 		if on == "" {
@@ -349,10 +485,51 @@ func (e *Engine) preflight() error {
 			return e.pause("busy", fmt.Sprintf("a git %s is in progress in this folder. Finish or abort it and sync continues by itself", what))
 		}
 	}
+	// git stash pop and git merge --squash leave conflict markers behind
+	// without saying that anything is in progress.
+	if out, err := e.R.Run("ls-files", "--unmerged", "-z"); err == nil && out != "" {
+		_, p, _ := strings.Cut(strings.SplitN(out, "\x00", 2)[0], "\t")
+		return e.pause("busy", fmt.Sprintf("git could not combine %s by itself and has probably left conflict markers in it. Correct the file, then run: git add %q. Sync continues by itself", p, p))
+	}
 	if e.st.Pause == "branch" || e.st.Pause == "busy" {
 		e.unpause()
 	}
 	return nil
+}
+
+// gitMark notices git at work by hand in this folder. Git changes the files
+// first and says what it did last, so anything read meanwhile may be half of
+// one state and half of another. Every such command writes git's index, and
+// holds a lock on it until it is done.
+func (e *Engine) gitMark() (string, error) {
+	f := filepath.Join(e.R.GitDir, "index")
+	if exists(f+".lock") && !e.abandoned(f+".lock", 2*time.Minute) { // older: git was killed, or waits for a human
+		e.block = errors.New("git is at work in this folder. Sync continues by itself when it is done")
+		return "", errDirty
+	}
+	fi, err := os.Stat(f)
+	if err != nil {
+		return "", nil
+	}
+	_, ino := statExtra(fi)
+	return fmt.Sprint(fi.ModTime().UnixNano(), fi.Size(), ino), nil
+}
+
+// undisturbed says whether nobody has used git here since mark was taken.
+func (e *Engine) undisturbed(mark string) error {
+	now, err := e.gitMark()
+	if err != nil {
+		return err
+	}
+	if now == mark {
+		if b, err := os.ReadFile(filepath.Join(e.R.GitDir, "HEAD")); err == nil && strings.TrimSpace(string(b)) == "ref: "+e.branchRef() {
+			return nil
+		}
+		if head, _ := e.R.Line("symbolic-ref", "-q", "HEAD"); head == e.branchRef() {
+			return nil
+		}
+	}
+	return errDirty
 }
 
 func (e *Engine) Scan() Scan {
@@ -376,7 +553,10 @@ func (e *Engine) Scan() Scan {
 		}
 		e.ignored, e.ignoreAt, e.ignSig = ig, now, sig
 	}
-	return scanDir(e.R.Root, e.ignored, e.C.MaxFile)
+	e.pass++
+	s := scanDir(e.R.Root, e.ignored, e.C.MaxFile, e.young)
+	s.Young = append(s.Young, e.vanished()...)
+	return s
 }
 
 func exclude(p string) string { return ":(top,exclude,literal)" + p }
@@ -404,15 +584,35 @@ func (e *Engine) isLFS(p string) bool {
 
 // commit records the working folder. It returns the new HEAD.
 func (e *Engine) commit() (string, error) {
+	begun := time.Now()
 	if err := e.mend(); err != nil {
 		return "", err
 	}
-	head := e.R.Rev("HEAD")
+	if err := e.settle(); err != nil {
+		return "", err
+	}
+	mark, err := e.gitMark()
+	if err != nil {
+		return "", err
+	}
+	head, err := e.R.Find("HEAD")
+	if err != nil {
+		return "", err
+	}
 	headTree := ""
 	if head != "" {
-		headTree = e.R.Rev("HEAD^{tree}")
+		if headTree, err = e.R.Find("HEAD^{tree}"); err != nil {
+			return head, err
+		}
 	}
-	if e.readIndexTree() != head || !exists(e.index()) {
+	if mark := e.readIndexTree(); mark != head || !e.trusted || !exists(e.index()) {
+		if mark != head && mark != "" && head != "" {
+			// A crash right after the branch moved leaves the user's index as it
+			// was before, and the next "git commit" by hand would undo the rest.
+			if _, err := e.R.Run("diff-index", "--cached", "--quiet", mark, "--"); gitx.Code(err) != 1 {
+				e.unshared = true
+			}
+		}
 		_ = os.Remove(e.index() + ".lock")
 		var err error
 		if head == "" {
@@ -427,14 +627,43 @@ func (e *Engine) commit() (string, error) {
 			_ = os.Remove(e.index())
 			return head, err
 		}
+		e.trusted = true
+	}
+	for _, c := range e.st.Conflicts { // cut off before they were written, or cleaned away
+		if !exists(e.BundleDir(c.ID)) {
+			e.writeBundle(c)
+		}
+	}
+	if head != "" && e.usesLFS(head) {
+		e.hasLFS()
+	}
+	if err := e.holdTwins(head); err != nil {
+		return head, err
+	}
+	if id, err := e.keepAgents(head); err != nil {
+		return head, err
+	} else if id != head {
+		return id, errDirty // again, now with the editor's version
 	}
 	sc := e.Scan()
+	if err := e.recheck(); err != nil {
+		_ = os.Remove(e.index())
+		return head, err
+	}
 	e.left = map[string]string{}
 	e.growing = false
+	e.restless = map[string]bool{}
+	for _, p := range sc.Young {
+		e.restless[p] = true
+	}
 	shared := map[string]side{} // what a commit by hand has published of a held file
 	for p, h := range e.st.Held {
 		if h.Shared != nil && head != "" {
-			if t, _ := e.R.TreeEntry(head, p); side(t) != *h.Shared {
+			t, err := e.R.EntryAt(head, p)
+			if err != nil {
+				return head, err
+			}
+			if side(t) != *h.Shared {
 				shared[p] = *h.Shared
 			}
 		}
@@ -446,14 +675,36 @@ func (e *Engine) commit() (string, error) {
 		}
 	}
 	var skip []string
-	for p := range e.st.Held {
+	for p, h := range e.st.Held {
 		skip = append(skip, p)
+		if h.Twin != "" {
+			skip = append(skip, h.Twin)
+		}
 	}
 	// What Godot writes next to a file belongs to it.
 	aside := func(p string) { skip = append(skip, p, p+".import", p+".uid") }
+	for _, p := range sc.Odd {
+		skip = append(skip, p)
+		e.left[p] = "odd"
+		if e.tracked([]string{p})[p] {
+			e.warnOnce("odd", fmt.Sprintf("%s is a pipe, socket or device here, but a normal file for the others. It is left as it is on both sides.", p))
+		}
+	}
+	for _, p := range sc.Cloud {
+		real := path.Join(path.Dir(p), strings.TrimSuffix(path.Base(p)[1:], ".icloud"))
+		skip = append(skip, p, real)
+		e.left[real] = "cloud"
+		e.warnOnce("cloud", fmt.Sprintf("%s is only in iCloud at the moment, so jam leaves it alone. Turn on Keep Downloaded for the project folder in Finder, or move the project out of iCloud.", real))
+	}
 	for _, p := range sc.Growing {
 		skip = append(skip, p)
 		e.left[p], e.growing = "growing", true
+	}
+	for p := range e.doubtful() {
+		if _, held := e.st.Held[p]; !held && e.asking(p) {
+			skip = append(skip, p)
+			e.left[p], e.growing = "asking", true
+		}
 	}
 	for _, p := range sc.Nested {
 		skip = append(skip, p)
@@ -463,9 +714,9 @@ func (e *Engine) commit() (string, error) {
 		}
 	}
 	for _, p := range sc.Large {
-		if !e.isLFS(p) {
+		if !e.isLFS(p) || !e.hasLFS() {
 			aside(p)
-			e.left[p] = "large"
+			e.left[p], e.left[p+".import"], e.left[p+".uid"] = "large", "large", "large"
 			e.warnOnce("large", fmt.Sprintf("%s is larger than %d MB, which most git hosts refuse, so it is not shared. Make it smaller, use Git LFS, or add it to .gitignore.", p, e.C.MaxFile>>20))
 		}
 	}
@@ -493,6 +744,9 @@ func (e *Engine) commit() (string, error) {
 	var addErr error
 	for i := 0; i < 4; i++ {
 		_, addErr = e.idxIn([]byte(spec), "add", "-A", "--ignore-errors", "--pathspec-from-file=-", "--pathspec-file-nul")
+		if addErr != nil && strings.Contains(addErr.Error(), "paths are ignored by one of your") && !strings.Contains(addErr.Error(), "error: ") {
+			addErr = nil // a held file in an ignored folder; everything else was added
+		}
 		if addErr == nil {
 			break
 		}
@@ -507,21 +761,38 @@ func (e *Engine) commit() (string, error) {
 			return head, addErr
 		}
 	}
+	if err := e.addTwins(); err != nil {
+		_ = os.Remove(e.index())
+		return head, err
+	}
 	tree, err := e.idx("write-tree")
 	if err != nil {
 		_ = os.Remove(e.index())
 		return head, err
 	}
 	tree = strings.TrimSpace(tree)
-	if tree == headTree || head == "" && e.isEmpty(tree) {
+	if tree, err = e.putBack(headTree, tree, sc.Young); err != nil {
+		_ = os.Remove(e.index())
+		return head, err
+	}
+	if tree == headTree {
 		if e.st.Pause == "deletes" {
 			e.unpause()
 		}
+		if e.unshared {
+			e.unshared = !e.shareIndex()
+		}
 		return head, nil
+	}
+	if err := e.undisturbed(mark); err != nil {
+		return head, err
 	}
 	ch, err := e.R.Diff(headTree, tree)
 	if err != nil {
 		return head, err
+	}
+	if len(ch) == 0 { // an empty folder, before the first files
+		return head, nil
 	}
 	if err := e.guardDeletes(headTree, ch); err != nil {
 		return head, err
@@ -549,20 +820,135 @@ func (e *Engine) commit() (string, error) {
 		return head, err
 	}
 	id = strings.TrimSpace(id)
-	if err := e.moveHead(id, head); err != nil {
-		return head, e.blocked(err)
+	if err := e.undisturbed(mark); err != nil {
+		return head, err
 	}
-	for _, c := range ch { // the editor on this computer has to notice agents too
-		if c.Status == "M" && e.H.AgentWrote(c.Path) {
+	// The editor on this computer has to notice agents too. That it still has
+	// the older version is noted before the branch moves: if jam died in between,
+	// its next save would undo what the agent did.
+	landed := map[string]int64{}
+	was := e.st.Behind
+	e.st.Behind = map[string][]Step{}
+	for p, l := range was {
+		e.st.Behind[p] = append([]Step{}, l...)
+	}
+	for _, c := range ch {
+		if c.Status == "M" && e.foreign(c.Path) {
 			if g := e.land(c.Path, side{c.Old[0], c.Old[1]}, side{c.New[0], c.New[1]}); g > 0 {
-				if err := e.save(); err != nil {
-					return id, err
-				}
-				e.H.Wrote(c.Path, g)
+				landed[c.Path] = g
 			}
+		} else if c.Status == "M" && !e.isOwn(c.Path) {
+			e.note(c.Path, side{c.Old[0], c.Old[1]}, side{c.New[0], c.New[1]})
 		}
 	}
+	if len(landed) > 0 {
+		err = e.save()
+	}
+	if err == nil {
+		if err = e.moveHead(id, head); err != nil {
+			err = e.blocked(err)
+		}
+	}
+	if err != nil {
+		e.st.Behind = was
+		return head, err
+	}
+	for p, g := range landed {
+		e.H.Wrote(p, g)
+	}
+	e.others = nil
+	e.forgetAgents(paths, begun)
 	return id, nil
+}
+
+// putBack takes changes out of the index that must not be shared yet, and
+// returns the tree without them. They stay on disk.
+func (e *Engine) putBack(headTree, tree string, young []string) (string, error) {
+	if tree == headTree && len(e.st.Held) == 0 {
+		return tree, nil
+	}
+	ch, err := e.R.Diff(headTree, tree)
+	if err != nil {
+		return "", err
+	}
+	old := map[string]side{}
+	was := map[string]side{}
+	var ps []string
+	for _, c := range ch {
+		was[c.Path] = side{c.Old[0], c.Old[1]}
+		ps = append(ps, c.Path)
+	}
+	for _, p := range e.unripe(ch, young) {
+		old[p] = was[p]
+		e.left[p], e.growing = "growing", true
+	}
+	for p, h := range e.st.Held {
+		if h.Reason == ReasonLocal {
+			ps = append(ps, p)
+		}
+	}
+	for _, p := range e.lfsMissing(tree, ps) {
+		if _, changed := was[p]; changed {
+			old[p] = was[p]
+		}
+		e.left[p] = "lfs"
+	}
+	if len(old) == 0 {
+		return tree, nil
+	}
+	if _, err := e.idxIn(e.indexInfo(old), "update-index", "-z", "--index-info"); err != nil {
+		return "", err
+	}
+	t, err := e.idx("write-tree")
+	return strings.TrimSpace(t), err
+}
+
+// lfsMissing returns those of the paths that Git LFS has to handle, if it is
+// not installed here. Without it git would share the whole big file, or put a
+// little text file where a picture should be.
+func (e *Engine) lfsMissing(tree string, ps []string) (hit []string) {
+	if len(ps) == 0 || !e.usesLFS(tree) || e.hasLFS() {
+		return nil
+	}
+	tmp := filepath.Join(e.R.JamDir, "index.attr")
+	defer os.Remove(tmp)
+	env := []string{"GIT_INDEX_FILE=" + tmp}
+	if _, err := e.R.RunOpt(gitx.Opt{Env: env}, "read-tree", tree); err != nil {
+		return nil
+	}
+	out, err := e.R.RunOpt(gitx.Opt{Env: env, Stdin: []byte(strings.Join(ps, "\x00") + "\x00")}, "check-attr", "--cached", "-z", "--stdin", "filter")
+	if err != nil {
+		return nil
+	}
+	f := strings.Split(out, "\x00")
+	for i := 0; i+2 < len(f); i += 3 {
+		if f[i+2] == "lfs" {
+			hit = append(hit, f[i])
+		}
+	}
+	if len(hit) > 0 {
+		e.warnOnce("lfs", fmt.Sprintf("This project keeps big files such as %s in Git LFS, which is not set up on this computer. Those files are neither sent nor updated here. Install git-lfs, then run: git lfs install && git lfs pull", hit[0]))
+	}
+	return hit
+}
+
+func (e *Engine) hasLFS() bool {
+	wait := 10 * time.Second
+	if e.lfsReady {
+		wait = 10 * time.Minute
+	}
+	if time.Since(e.lfsAsked) > wait {
+		e.R.Always()
+		_, err := e.R.Run("lfs", "version")
+		e.lfsReady = err == nil && (e.R.Config("filter.lfs.process") != "" || e.R.Config("filter.lfs.clean") != "")
+		e.lfsAsked = time.Now()
+		if e.lfsReady {
+			e.R.Always()
+		} else { // settings may be left from an earlier installation: every git add would fail
+			e.R.Always("-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.required=false")
+		}
+	}
+	return e.lfsReady
 }
 
 // Entry is one step of the shared history, with the files it touched.
@@ -576,14 +962,14 @@ type Entry struct {
 
 // Recent lists the latest changes of everybody, newest first.
 func (e *Engine) Recent(n int) []Entry {
-	out, err := e.R.Run("log", fmt.Sprintf("-%d", n), "--no-merges", "--no-renames", "--name-status", "-z", "--format=%x01%h%x02%ct%x02%an%x02%B%x03", "HEAD")
+	out, err := e.R.RunOpt(gitx.Opt{Timeout: 5 * time.Second}, "log", fmt.Sprintf("-%d", n), "--no-merges", "--no-renames", "--name-status", "-z", "--format="+sepRec+"%h"+sepField+"%ct"+sepField+"%an"+sepField+"%B"+sepEnd, "HEAD")
 	if err != nil {
 		return nil
 	}
 	var es []Entry
-	for _, rec := range strings.Split(out, "\x01")[1:] {
-		meta, files, _ := strings.Cut(rec, "\x03")
-		m := strings.SplitN(meta, "\x02", 4)
+	for _, rec := range strings.Split(out, sepRec)[1:] {
+		meta, files, _ := strings.Cut(rec, sepEnd)
+		m := strings.SplitN(meta, sepField, 4)
 		if len(m) < 4 {
 			continue
 		}
@@ -591,7 +977,7 @@ func (e *Engine) Recent(n int) []Entry {
 		fmt.Sscan(m[1], &x.At)
 		x.At *= 1000
 		if x.By.Human == "" {
-			x.By.Human = m[2]
+			x.By.Human = plain(m[2])
 		}
 		f := strings.Split(strings.Trim(files, "\x00\n"), "\x00")
 		for i := 0; i+1 < len(f); i += 2 {
@@ -618,7 +1004,7 @@ func (e *Engine) blocked(err error) error {
 	return errDirty
 }
 
-// Growing reports whether something waits for a big file to be complete.
+// Growing reports whether something waits for a file to be complete.
 func (e *Engine) Growing() bool { e.mu.Lock(); defer e.mu.Unlock(); return e.growing }
 
 // distrust runs once after jam's own notes were lost. A file that differs from
@@ -633,7 +1019,7 @@ func (e *Engine) distrust(ch []gitx.Change) error {
 		}
 		mine, theirs := side{c.New[0], c.New[1]}, side{c.Old[0], c.Old[1]}
 		x := &Conflict{ID: e.H.NewConflictID(), Path: c.Path, At: time.Now().UnixMilli(), Ours: mine, Theirs: theirs,
-			Why: "jam lost its notes and cannot tell which version is newer", OursBy: Author{Human: e.C.Human}, TheirsBy: e.lastAuthor(c.Path, "HEAD", "")}
+			Why: "jam lost its notes and cannot tell which version is newer", Runs: runsByItself(c.Path, theirs.Mode), Unshared: e.notForSharing(c.Path), OursBy: Author{Human: e.C.Human}, TheirsBy: e.lastAuthor(c.Path, "HEAD", "")}
 		e.st.Conflicts[x.ID] = x
 		e.st.Held[c.Path] = Held{Reason: ReasonConflict, Conflict: x.ID, Shared: &theirs}
 		old[c.Path] = theirs
@@ -669,11 +1055,6 @@ func (e *Engine) SetHuman(n string) {
 	e.C.Human = n
 }
 
-func (e *Engine) isEmpty(tree string) bool {
-	out, err := e.R.Run("ls-tree", tree)
-	return err == nil && out == ""
-}
-
 func firstLine(s string) string {
 	s = strings.TrimSpace(s)
 	if i := strings.IndexByte(s, '\n'); i > 0 {
@@ -700,22 +1081,22 @@ func (e *Engine) moveHead(to, from string) error {
 	if _, err := e.R.Run("update-ref", "-m", "jam", e.branchRef(), to, old); err != nil {
 		return err
 	}
+	e.unshared = !e.shareIndex()
 	_ = os.WriteFile(e.indexMark(), []byte(to), 0o644)
-	e.shareIndex()
 	return nil
 }
 
-func (e *Engine) shareIndex() {
+func (e *Engine) shareIndex() bool {
 	b, err := os.ReadFile(e.index())
 	if err != nil {
-		return
+		return true // it is made anew from the branch, and shared with the next change
 	}
 	dst := filepath.Join(e.R.GitDir, "index")
 	lock := dst + ".lock"
 	for i := 0; i < 10; i++ {
 		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 		if err != nil {
-			if fi, serr := os.Stat(lock); serr == nil && time.Since(fi.ModTime()) > 30*time.Minute {
+			if e.abandoned(lock, 30*time.Minute) {
 				_ = os.Remove(lock) // left behind by a git that was killed
 			}
 			time.Sleep(30 * time.Millisecond) // git itself is using it right now
@@ -731,8 +1112,9 @@ func (e *Engine) shareIndex() {
 		if err != nil {
 			os.Remove(lock)
 		}
-		return
+		return err == nil
 	}
+	return false
 }
 
 func (e *Engine) identity() []string {
@@ -917,6 +1299,12 @@ func (e *Engine) Sync(network bool) Result {
 		return res
 	}
 	defer func() { e.allowDeletes = false }()
+	if err := e.begin(); err != nil {
+		return fail(err)
+	}
+	if _, err := os.Stat(e.R.GitDir); err != nil {
+		return fail(fmt.Errorf("the project folder %s is not there. If you moved it, run jam in its new place. If it is on another disk, connect that", e.R.Root))
+	}
 	if network && e.C.Remote != "" {
 		// Record first: work must be safe even while the network is slow.
 		if e.preflight() == nil {
@@ -947,6 +1335,9 @@ func (e *Engine) Sync(network bool) Result {
 		}
 		if try > 0 {
 			time.Sleep(time.Duration(40*try) * time.Millisecond)
+			if err := e.preflight(); err != nil {
+				return fail(err)
+			}
 		}
 		if _, err := e.commit(); err != nil {
 			if errors.Is(err, errDirty) {
@@ -980,6 +1371,9 @@ func (e *Engine) Sync(network bool) Result {
 			if e.heal(err) || e.unlock(err) {
 				continue
 			}
+			if errors.Is(err, errPaused) && network && e.NetErr == "" {
+				_ = e.push(false) // the others should know, and talk about it
+			}
 			return fail(err)
 		}
 		e.count()
@@ -1012,6 +1406,7 @@ func (e *Engine) Sync(network bool) Result {
 	}
 	if network {
 		e.LastSync = time.Now()
+		e.tidy()
 	}
 	return res
 }
@@ -1069,6 +1464,8 @@ func (e *Engine) writePeerState() error {
 	return err
 }
 
+const maxPeers = 500
+
 // PeerStates returns what every other computer last shared, by peer id.
 func (e *Engine) PeerStates(known map[string]string) (map[string]string, map[string][]byte) {
 	refs := map[string]string{}
@@ -1077,15 +1474,28 @@ func (e *Engine) PeerStates(known map[string]string) (map[string]string, map[str
 	if err != nil {
 		return known, news
 	}
-	for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
+	ls := strings.Split(strings.TrimSpace(out), "\n")
+	// Anybody can add thousands. Who is known already goes first.
+	sort.SliceStable(ls, func(i, j int) bool {
+		k := func(l string) bool {
+			r, _, _ := strings.Cut(l, " ")
+			return known[strings.TrimPrefix(r, "refs/jam/peers/")] != ""
+		}
+		return k(ls[i]) && !k(ls[j])
+	})
+	for _, l := range ls {
 		ref, id, ok := strings.Cut(l, " ")
 		peer := strings.TrimPrefix(ref, "refs/jam/peers/")
-		if !ok || peer == e.C.PeerID {
+		if !ok || peer == e.C.PeerID || len(peer) > 100 {
 			continue
+		}
+		if len(refs) == maxPeers {
+			e.warnOnce("peers", fmt.Sprintf("More than %d computers are registered in this repository; the others are ignored. See: git ls-remote %s 'refs/jam/peers/*'", maxPeers, e.C.Remote))
+			break
 		}
 		refs[peer] = id
 		if known[peer] != id {
-			if b, err := e.R.Run("cat-file", "blob", id+":state.json"); err == nil && len(b) < 4<<20 {
+			if b, err := e.R.PeerState(id); err == nil {
 				news[peer] = []byte(b)
 			}
 		}
@@ -1104,7 +1514,10 @@ func (e *Engine) usesLFS(head string) bool {
 
 func (e *Engine) push(files bool) error {
 	var specs []string
-	head := e.R.Rev("HEAD")
+	head, err := e.R.Find("HEAD")
+	if err != nil {
+		return err
+	}
 	remote := e.R.Rev(e.remoteRef())
 	files = files && head != "" && head != remote
 	if files {
@@ -1122,8 +1535,7 @@ func (e *Engine) push(files bool) error {
 	args := []string{"-c", "http.lowSpeedLimit=100", "-c", "http.lowSpeedTime=30", "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no"}
 	args = append(args, "--no-verify") // hooks are for humans who push now and then
 	var out string
-	var err error
-	if files && e.usesLFS(head) {
+	if files && e.usesLFS(head) && e.hasLFS() {
 		e.outside(func() {
 			_, err = e.R.RunOpt(gitx.Opt{Network: true, Timeout: 30 * time.Minute}, "lfs", "push", e.C.Remote, e.branchRef())
 		})
@@ -1170,14 +1582,23 @@ func (e *Engine) push(files bool) error {
 		strings.Contains(reason, "stale info") || strings.Contains(reason, "cannot lock ref") || strings.Contains(reason, "failed to update ref") || strings.Contains(reason, "reference already exists")) {
 		return errDirty
 	}
+	if damaged(err) { // here, not on the server
+		return err
+	}
+	if m := tooBig.FindString(err.Error()); m != "" {
+		return fmt.Errorf("the git server refused the upload: %s. That file was committed by hand. To take it out again: git reset --soft %s   Your files stay as they are, and jam then shares everything but this one", m, e.remoteRef())
+	}
 	if reason != "" {
 		return fmt.Errorf("the git server refused the upload: %s. %s", reason, firstRemoteLine(err.Error()))
 	}
 	return err
 }
 
+// tooBig is what GitHub and GitLab say about files over their limit.
+var tooBig = regexp.MustCompile(`(?i)file \S.* is [0-9.]+ ?MB; this (is larger than|exceeds) [^.\n]*`)
+
 func firstRemoteLine(s string) string {
-	for _, l := range strings.Split(s, "\n") {
+	for _, l := range strings.Split(strings.TrimPrefix(s, "git push: "), "\n") {
 		if l = strings.TrimSpace(l); strings.HasPrefix(l, "remote:") && strings.TrimSpace(l[7:]) != "" {
 			return strings.TrimSpace(l[7:])
 		}

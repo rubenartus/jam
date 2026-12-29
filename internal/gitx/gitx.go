@@ -14,8 +14,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 type Repo struct {
@@ -23,6 +26,12 @@ type Repo struct {
 	GitDir string // absolute .git directory
 	JamDir string // GitDir/jam: everything private to this computer
 	sshCmd string
+	ssh    sync.Once // sshCmd is found out when it is first needed
+	extra  atomic.Pointer[[]string]
+	// Busy names a lock file that every git started from here holds together,
+	// except those that talk to a server or work apart. A git goes on when jam is killed, and
+	// this is how the next jam knows.
+	Busy string
 }
 
 type Err struct {
@@ -52,7 +61,35 @@ func Direct() {
 	program = p
 }
 
-func (e *Err) Error() string {
+var secretRe = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*)://([^\s/'"]*)@`)
+
+// Redact removes passwords and tokens from the git addresses in a text. A user
+// name can be a token too, except with ssh, where the address needs it.
+func Redact(s string) string {
+	return secretRe.ReplaceAllStringFunc(s, func(m string) string {
+		scheme, user, _ := strings.Cut(strings.TrimSuffix(m, "@"), "://")
+		if user, _, _ = strings.Cut(user, ":"); strings.Contains(scheme, "ssh") && user != "" {
+			return scheme + "://" + user + "@"
+		}
+		return scheme + "://"
+	})
+}
+
+// CheckAddress refuses what git would not take for the address of a server or
+// a folder, but for an option or for a program to start.
+func CheckAddress(u string) error {
+	i := strings.Index(u, "::")
+	if strings.HasPrefix(u, "-") || i > 0 && helperRe.MatchString(u[:i]) || strings.ContainsFunc(u, unicode.IsControl) {
+		return fmt.Errorf("%q is not a git address. Use one that starts with https:// or ssh://, or looks like git@github.com:you/game.git", Redact(u))
+	}
+	return nil
+}
+
+var helperRe = regexp.MustCompile(`^[A-Za-z0-9+._-]+$`)
+
+func (e *Err) Error() string { return Redact(e.text()) }
+
+func (e *Err) text() string {
 	msg := strings.TrimSpace(e.Stderr)
 	if msg == "" {
 		msg = strings.TrimSpace(e.Stdout)
@@ -90,33 +127,106 @@ type Opt struct {
 	Timeout time.Duration
 	Dir     string
 	Network bool
+	hold    *os.File
+	Apart   bool // long work that changes nothing in the project: see Busy
+	Hooks   bool // let the git hooks of the human run
+	Max     int  // bytes of output; more is an error. 0 means 1 GB
 }
+
+// limited keeps output that never ends from filling the memory.
+type limited struct {
+	b    bytes.Buffer // not embedded: its ReadFrom would go around the limit
+	max  int
+	full func()
+}
+
+func (l *limited) String() string { return l.b.String() }
+
+func (l *limited) Write(p []byte) (int, error) {
+	if l.b.Len()+len(p) > l.max {
+		l.full()
+		return 0, errTooMuch
+	}
+	return l.b.Write(p)
+}
+
+var errTooMuch = errors.New("git had more to say than fits")
+
+// TooMuch reports whether a command was stopped because of its output.
+func TooMuch(err error) bool { return errors.Is(err, errTooMuch) }
 
 var fixed = []string{
 	"-c", "core.quotepath=false",
 	"-c", "merge.directoryRenames=false",
 	"-c", "gc.auto=0",
+	// Git leaves it to chance when a commit reaches the disk. After a power
+	// failure the branch would point to nothing.
+	"-c", "core.fsync=objects,derived-metadata,reference",
+	"-c", "core.fsyncMethod=batch",
 	"-c", "core.fsmonitor=false",
+	"-c", "core.splitIndex=false", // jam copies the index, which must be whole
 	"-c", "core.safecrlf=false",
+	"-c", "push.gpgSign=false",
 	"-c", "color.ui=false",
 	"-c", "log.showSignature=false",
 	"-c", "advice.addEmbeddedRepo=false",
+}
+
+// only holds what is meant for one repository or one command. jam may have
+// been started from a git hook or alias, and its background process lives on.
+var only = map[string]bool{}
+
+func init() {
+	for _, k := range strings.Fields(`GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+		GIT_COMMON_DIR GIT_PREFIX GIT_NAMESPACE GIT_ALTERNATE_OBJECT_DIRECTORIES
+		GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
+		GIT_EDITOR GIT_EXTERNAL_DIFF LC_ALL LANGUAGE
+		GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE GIT_SHALLOW_FILE
+		GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS GIT_QUARANTINE_PATH GIT_INTERNAL_SUPER_PREFIX
+		GIT_ATTR_SOURCE GIT_DIFF_OPTS GIT_AUTHOR_DATE GIT_COMMITTER_DATE GIT_REFLOG_ACTION GIT_CURL_VERBOSE`) {
+		only[k] = true
+	}
 }
 
 func cleanEnv() []string {
 	var out []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		switch k {
-		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-			"GIT_COMMON_DIR", "GIT_PREFIX", "GIT_NAMESPACE", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-			"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
-			"GIT_EDITOR", "GIT_EXTERNAL_DIFF", "GIT_TRACE", "LC_ALL", "LANGUAGE":
+		if only[k] || strings.HasPrefix(k, "GIT_TRACE") {
 			continue
 		}
 		out = append(out, kv)
 	}
 	return append(out, "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_EDITOR=true", "GIT_PAGER=cat")
+}
+
+// running are the gits at work. They do not hear a Ctrl-C by themselves.
+var running = struct {
+	sync.Mutex
+	m   map[int]chan struct{}
+	off bool
+}{m: map[int]chan struct{}{}}
+
+// Abort ends every git that runs and starts no more. Git gets the time to
+// remove its locks and half a copy.
+func Abort() {
+	running.Lock()
+	running.off = true
+	m := map[int]chan struct{}{}
+	for pid, done := range running.m {
+		m[pid] = done
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+	}
+	running.Unlock()
+	late := time.After(5 * time.Second)
+	for pid, done := range m {
+		select {
+		case <-done:
+		case <-late:
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			late = time.After(0)
+		}
+	}
 }
 
 // Exec runs git in dir without needing a Repo.
@@ -126,21 +236,43 @@ func Exec(dir string, o Opt, args ...string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), o.Timeout)
 	defer cancel()
-	full := append(append([]string{}, fixed...), args...)
+	full := append([]string{}, fixed...)
+	if !o.Hooks { // they can be files of the project, and syncing must not run those
+		full = append(full, "-c", "core.hooksPath=/dev/null")
+	}
+	full = append(full, args...)
 	cmd := exec.Command(program, full...)
 	cmd.Dir = dir
 	cmd.Env = append(cleanEnv(), o.Env...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if o.hold != nil {
+		cmd.ExtraFiles = []*os.File{o.hold}
+	}
 	if o.Stdin != nil {
 		cmd.Stdin = bytes.NewReader(o.Stdin)
 	}
-	var so, se bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &so, &se
+	if o.Max == 0 {
+		o.Max = 1 << 30
+	}
+	var se bytes.Buffer
+	tooMuch := false
+	so := &limited{max: o.Max, full: func() { tooMuch = true; cancel() }}
+	cmd.Stdout, cmd.Stderr = so, &se
 	cmd.WaitDelay = 2 * time.Second
-	if err := cmd.Start(); err != nil {
+	done := make(chan struct{})
+	running.Lock()
+	if running.off {
+		running.Unlock()
+		return "", errors.New("interrupted")
+	}
+	err := cmd.Start()
+	if err == nil {
+		running.m[cmd.Process.Pid] = done
+	}
+	running.Unlock()
+	if err != nil {
 		return "", fmt.Errorf("could not run git: %w", err)
 	}
-	done := make(chan struct{})
 	timedOut := make(chan struct{})
 	go func() {
 		select {
@@ -156,8 +288,14 @@ func Exec(dir string, o Opt, args ...string) (string, error) {
 		case <-done:
 		}
 	}()
-	err := cmd.Wait()
+	err = cmd.Wait()
+	running.Lock()
+	delete(running.m, cmd.Process.Pid)
+	running.Unlock()
 	close(done)
+	if tooMuch { // written before Wait returned
+		return "", fmt.Errorf("git %s: %w", first(args), errTooMuch)
+	}
 	select {
 	case <-timedOut:
 		return so.String(), &Err{Args: args, Code: -1, Stderr: fmt.Sprintf("timed out after %s", o.Timeout)}
@@ -177,6 +315,13 @@ func Exec(dir string, o Opt, args ...string) (string, error) {
 	return so.String(), nil
 }
 
+func first(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return args[0]
+}
+
 func Open(dir string) (*Repo, error) {
 	out, err := Exec(dir, Opt{}, "rev-parse", "--show-toplevel", "--absolute-git-dir")
 	if err != nil {
@@ -191,7 +336,6 @@ func Open(dir string) (*Repo, error) {
 	if err := os.MkdirAll(r.JamDir, 0o755); err != nil {
 		return nil, err
 	}
-	r.sshCmd = r.pickSSH()
 	return r, nil
 }
 
@@ -201,7 +345,9 @@ func (r *Repo) pickSSH() string {
 	if os.Getenv("GIT_SSH_COMMAND") != "" || os.Getenv("GIT_SSH") != "" || r.Config("core.sshCommand") != "" {
 		return ""
 	}
-	base := "ssh -o BatchMode=yes -o ConnectTimeout=15"
+	// After a laptop slept, its old connection is dead but looks alive. Asking
+	// the server for a sign of life ends the wait after half a minute.
+	base := "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3"
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return base
@@ -214,15 +360,62 @@ func (r *Repo) pickSSH() string {
 	return base + " -o ControlMaster=auto -o ControlPersist=120 -o ControlPath=" + dir + "/%C"
 }
 
+// Always adds these arguments to every git command from now on.
+func (r *Repo) Always(args ...string) { r.extra.Store(&args) }
+
 func (r *Repo) RunOpt(o Opt, args ...string) (string, error) {
-	if o.Network && r.sshCmd != "" {
-		o.Env = append(o.Env, "GIT_SSH_COMMAND="+r.sshCmd)
+	if o.Network {
+		r.ssh.Do(func() { r.sshCmd = r.pickSSH() })
+		if r.sshCmd != "" {
+			o.Env = append(o.Env, "GIT_SSH_COMMAND="+r.sshCmd)
+		}
 	}
 	dir := r.Root
 	if o.Dir != "" {
 		dir = o.Dir
 	}
+	if x := r.extra.Load(); x != nil {
+		args = append(append([]string{}, *x...), args...)
+	}
+	if r.Busy != "" && !o.Network && !o.Hooks && !o.Apart {
+		f, err := r.lockBusy(syscall.LOCK_SH)
+		if err != nil {
+			return "", fmt.Errorf("could not run git: %w", err)
+		}
+		defer f.Close()
+		o.hold = f
+	}
 	return Exec(dir, o, args...)
+}
+
+func (r *Repo) lockBusy(how int) (*os.File, error) {
+	f, err := os.OpenFile(r.Busy, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		if err = syscall.Flock(int(f.Fd()), how); !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// Idle says whether no git from an earlier jam is at work any more. One that
+// this jam has running at the moment counts too, so ask again.
+func (r *Repo) Idle() (bool, error) {
+	f, err := r.lockBusy(syscall.LOCK_EX | syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, f.Close()
 }
 
 func (r *Repo) Run(args ...string) (string, error) { return r.RunOpt(Opt{}, args...) }
@@ -249,6 +442,25 @@ func (r *Repo) Rev(name string) string {
 	return s
 }
 
+// Find is Rev for places where "there is none" must not be confused with "git
+// could not run just now" (no memory, too many processes or open files).
+func (r *Repo) Find(name string) (string, error) {
+	s, err := r.Line("rev-parse", "--verify", "--quiet", "--end-of-options", name)
+	if Code(err) == 1 {
+		return "", nil
+	}
+	return s, err
+}
+
+// Has is IsAncestor for the same places.
+func (r *Repo) Has(a, b string) (bool, error) {
+	_, err := r.Run("merge-base", "--is-ancestor", a, b)
+	if Code(err) == 1 {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (r *Repo) IsAncestor(a, b string) bool {
 	_, err := r.Run("merge-base", "--is-ancestor", a, b)
 	return err == nil
@@ -257,6 +469,11 @@ func (r *Repo) IsAncestor(a, b string) bool {
 func (r *Repo) Blob(id string) ([]byte, error) {
 	s, err := r.Run("cat-file", "blob", id)
 	return []byte(s), err
+}
+
+// PeerState reads what another computer says about itself.
+func (r *Repo) PeerState(commit string) (string, error) {
+	return r.RunOpt(Opt{Max: 4 << 20}, "cat-file", "blob", commit+":state.json")
 }
 
 func (r *Repo) HashWrite(b []byte) (string, error) {
@@ -268,12 +485,19 @@ type Entry struct{ Mode, ID string }
 
 // TreeEntry returns the entry at path in a commit or tree; ok is false when absent.
 func (r *Repo) TreeEntry(rev, path string) (Entry, bool) {
+	e, err := r.EntryAt(rev, path)
+	return e, err == nil && e.ID != ""
+}
+
+// EntryAt is TreeEntry for places where "not there" must not be confused with
+// "git could not run". The entry is zero when there is none.
+func (r *Repo) EntryAt(rev, path string) (Entry, error) {
 	if rev == "" {
-		return Entry{}, false
+		return Entry{}, nil
 	}
 	out, err := r.RunOpt(Opt{Env: []string{"GIT_LITERAL_PATHSPECS=1"}}, "ls-tree", "-z", "--full-tree", rev, "--", path)
 	if err != nil {
-		return Entry{}, false
+		return Entry{}, err
 	}
 	for _, rec := range strings.Split(out, "\x00") {
 		meta, p, ok := strings.Cut(rec, "\t")
@@ -282,10 +506,10 @@ func (r *Repo) TreeEntry(rev, path string) (Entry, bool) {
 		}
 		f := strings.Fields(meta)
 		if len(f) == 3 && (f[1] == "blob" || f[1] == "commit") {
-			return Entry{f[0], f[2]}, true
+			return Entry{f[0], f[2]}, nil
 		}
 	}
-	return Entry{}, false
+	return Entry{}, nil
 }
 
 type Change struct {

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"charm.land/huh/v2"
@@ -58,9 +59,21 @@ func formTheme(margin bool) huh.Theme {
 
 // fill asks one or more pages of questions.
 func fill(gs ...*huh.Group) error {
+	return runForm(huh.NewForm(gs...))
+}
+
+// filling ends the form that is on the screen.
+var filling atomic.Pointer[context.CancelFunc]
+
+func runForm(f *huh.Form) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	filling.Store(&cancel)
+	defer filling.Store(nil)
 	w, _ := termSize()
-	err := huh.NewForm(gs...).WithTheme(formTheme(true)).WithWidth(min(w-2, 78)).WithAccessible(os.Getenv("ACCESSIBLE") != "").Run()
-	if errors.Is(err, huh.ErrUserAborted) {
+	err := f.WithTheme(formTheme(true)).WithWidth(min(w-2, 78)).RunWithContext(ctx)
+	// A form that was ended from outside reports no error, but nobody said yes.
+	if errors.Is(err, huh.ErrUserAborted) || ctx.Err() != nil || err == nil && f.State != huh.StateCompleted {
 		return errCancelled
 	}
 	return err
@@ -136,7 +149,7 @@ func welcome(r *gitx.Repo, dir string) (answers, error) {
 				return nil
 			})).WithHideFunc(func() bool { return where != "gh" }),
 			huh.NewGroup(huh.NewInput().Title("Git address").Placeholder("https://github.com/you/game.git").Value(&a.url).Validate(func(s string) error {
-				if !isURL(strings.TrimSpace(s)) {
+				if s = strings.TrimSpace(s); !isURL(s) || gitx.CheckAddress(s) != nil {
 					return errors.New("that does not look like a git address")
 				}
 				return nil
@@ -301,14 +314,7 @@ func ask(c *Client, cmd string, args []string) (Req, bool, error) {
 	if !ok {
 		return Req{}, false, nil
 	}
-	run := func(f *huh.Form) error {
-		w, _ := termSize()
-		err := f.WithTheme(formTheme(true)).WithWidth(min(w-2, 78)).WithAccessible(os.Getenv("ACCESSIBLE") != "").Run()
-		if errors.Is(err, huh.ErrUserAborted) {
-			return errCancelled
-		}
-		return err
-	}
+	run := runForm
 	switch cmd {
 	case "say":
 		f, q := sayForm(v)

@@ -352,7 +352,7 @@ func (m *mcp) wait(c *Client, key string, d time.Duration, token json.RawMessage
 	ctx, hangUp := context.WithCancel(context.Background())
 	defer hangUp()
 	go func() {
-		b, err := c.postCtx(ctx, "/api/wait", map[string]string{"key": key}, d)
+		b, err := c.postCtx(ctx, "/api/wait", map[string]any{"key": key, "asked": true}, d)
 		got <- ans{b, err}
 	}()
 	end := time.After(d + time.Second)

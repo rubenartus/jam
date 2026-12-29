@@ -16,6 +16,8 @@ import (
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
+
+	"jam/internal/engine"
 )
 
 const maxFile = 512 << 10
@@ -318,12 +320,29 @@ func Inside(root, p string) (string, error) {
 	rel, _ := filepath.Rel(rr, real)
 	segs := strings.Split(strings.ToLower(filepath.ToSlash(rel)), "/")
 	segs = append(segs, strings.Split(strings.ToLower(filepath.ToSlash(p)), "/")...)
+	hidden := engine.IsSecret(rel) || engine.IsSecret(p)
 	for i, seg := range segs {
-		if seg == ".git" || strings.HasPrefix(seg, ".env") || seg == ".ssh" || seg == ".jam" && i+1 < len(segs) && segs[i+1] == "local" && !(i+2 < len(segs) && segs[i+2] == "widgets") {
+		// Folders like .claude and .godot belong to one person or computer.
+		hidden = hidden || strings.HasPrefix(seg, ".") && strings.Trim(seg, ".") != "" && seg != ".jam"
+		if hidden || seg == ".jam" && i+1 < len(segs) && segs[i+1] == "local" && !(i+2 < len(segs) && segs[i+2] == "widgets") {
 			return "", fmt.Errorf("%s is not readable from the dashboard", p)
 		}
 	}
 	return real, nil
+}
+
+// readPlain reads one of the fixed files, unless it is a link, which
+// may lead out of the project, or huge.
+func readPlain(root, p string) ([]byte, error) {
+	f := filepath.Join(root, p)
+	fi, err := os.Lstat(f)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > 4<<20 {
+		return nil, fmt.Errorf("%s has to be an ordinary file", p)
+	}
+	return os.ReadFile(f)
 }
 
 const (
@@ -336,13 +355,13 @@ const (
 // adds one of the built-in tiles among the others.
 func Load(root, human string, now time.Time) ([]Widget, Settings) {
 	st := Settings{Title: filepath.Base(root), Theme: "auto", Accent: "", Density: "normal"}
-	if b, err := os.ReadFile(filepath.Join(root, "project.godot")); err == nil {
+	if b, err := readPlain(root, "project.godot"); err == nil {
 		if m := nameRe.FindSubmatch(b); m != nil {
 			st.Title = string(m[1])
 		}
 	}
 	for _, f := range []string{".jam/dashboard.md", ".jam/local/dashboard.md"} {
-		b, err := os.ReadFile(filepath.Join(root, f))
+		b, err := readPlain(root, f)
 		if err != nil {
 			continue
 		}

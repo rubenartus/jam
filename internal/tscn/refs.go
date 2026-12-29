@@ -48,15 +48,7 @@ func (s *section) set(k, v string) {
 
 // hide replaces paths by places, in every section that names a node.
 func (d *doc) hide(pl *places) {
-	at := map[string]string{} // path -> key
-	for _, s := range d.secs {
-		if s.kind == "node" {
-			if p := nodePath(s); p != "." {
-				at[p] = s.key
-				pl.id(s.key, p)
-			}
-		}
-	}
+	at := d.places(pl)
 	ref := func(v string) string {
 		p := unq(v)
 		if p == "." || p == "" {
@@ -97,7 +89,7 @@ func (d *doc) hide(pl *places) {
 }
 
 // show turns places back into paths and puts parents before their children.
-func (d *doc) show(pl *places, c *Conflict) {
+func (d *doc) show(pl *places, b, o, t *doc, c *Conflict) {
 	node := map[int]*section{}
 	for _, s := range d.secs {
 		if n, ok := pl.num[s.key]; ok && s.kind == "node" {
@@ -157,7 +149,7 @@ func (d *doc) show(pl *places, c *Conflict) {
 		}
 	}
 	bad := map[string]bool{}
-	var gone []*section
+	old := b.index()
 	for _, s := range d.secs {
 		if s.kind == "node" {
 			if m := placeRe.FindStringSubmatch(s.attrs["parent"]); m != nil {
@@ -177,23 +169,24 @@ func (d *doc) show(pl *places, c *Conflict) {
 			}
 		}
 		if s.kind == "connection" || s.kind == "editable" {
-			lost := false
+			lost := ""
 			for _, k := range []string{"from", "to", "path"} {
 				if m := placeRe.FindStringSubmatch(s.attrs[k]); m != nil {
 					n, _ := strconv.Atoi(m[1])
 					if _, ok := find(n, map[int]bool{}); !ok {
-						lost = true
+						lost = pl.was[n]
 					}
 				}
 			}
-			if lost { // Godot drops it as well when the node is deleted
-				gone = append(gone, s)
+			if lost != "" { // Godot drops it as well when the node is deleted
+				if old[s.key] == nil {
+					c.Reasons = append(c.Reasons, fmt.Sprintf("%s belongs to node %s, which the other side removed", s.header, lost))
+				}
 				continue
 			}
 		}
 		emit(s)
 	}
-	_ = gone
 	d.secs = secs
 	for _, s := range d.secs {
 		for _, k := range []string{"parent", "from", "to", "path"} {
@@ -203,10 +196,67 @@ func (d *doc) show(pl *places, c *Conflict) {
 			}
 		}
 	}
+	seen := map[string]string{} // two ways to name one node can end as the same
+	secs = nil
+	for _, s := range d.secs {
+		if s.kind == "connection" || s.kind == "editable" {
+			k := keyOf(s)
+			h, twice := seen[k]
+			if twice && h == s.header {
+				continue
+			}
+			if twice {
+				c.Reasons = append(c.Reasons, "both sides have "+s.header)
+			}
+			seen[k] = s.header
+		}
+		secs = append(secs, s)
+	}
+	d.secs = secs
+	d.showPaths(pl, o, t, c, func(n int) (string, bool) { return find(n, map[int]bool{}) })
+	d.strayPaths(b, o, t, c)
+}
+
+// closed: when one side turns off "Editable Children", Godot forgets what the
+// other changes on those children.
+func (d *doc) closed(pl *places, b, o, t *doc, c *Conflict) {
+	now := d.index()
+	for _, side := range []*doc{o, t} {
+		si := side.index()
+		for k, e := range b.index() {
+			m := placeRe.FindStringSubmatchIndex(e.attrs["path"])
+			if e.kind != "editable" || si[k] != nil || m == nil {
+				continue
+			}
+			n, _ := strconv.Atoi(e.attrs["path"][m[2]:m[3]])
+			top := now[pl.key[n]]
+			if top == nil {
+				continue
+			}
+			p := nodePath(top)
+			if rest := strings.Trim(e.attrs["path"][m[1]:], `"`); rest != "" {
+				p += "/" + rest
+			}
+			for _, s := range d.secs {
+				in := unq(s.attrs["parent"])
+				if s.kind == "node" && si[s.key] == nil && (strings.HasPrefix(in, p+"/") || in == p && s.attrs["type"] == "" && s.attrs["instance"] == "") {
+					c.Reasons = append(c.Reasons, fmt.Sprintf("%s was changed on one side, but the other turned off Editable Children of %s", label(s), p))
+				}
+			}
+		}
+	}
 }
 
 // words replaces places in a message by the path people know.
 func (pl *places) words(s string) string {
+	s = pathRe.ReplaceAllStringFunc(s, func(m string) string {
+		n, _ := strconv.Atoi(m[1 : len(m)-1])
+		if n >= 0 && n < len(pl.was) {
+			return pl.was[n]
+		}
+		return ""
+	})
+	s = strings.ReplaceAll(s, "\x02", "")
 	return placeRe.ReplaceAllStringFunc(s, func(m string) string {
 		n, _ := strconv.Atoi(m[1 : len(m)-1])
 		if n < len(pl.was) {
@@ -218,31 +268,52 @@ func (pl *places) words(s string) string {
 
 // ---- Resource numbers
 
-func (d *doc) renumber(kind, from, to string) {
-	fn := "ExtResource"
-	if kind == "sub_resource" {
-		fn = "SubResource"
+// renumber gives resources new ids. The keys of to are kind + ":" + id.
+func (d *doc) renumber(to map[string]string) {
+	if len(to) == 0 {
+		return
 	}
-	re := regexp.MustCompile(fn + `\(\s*"?` + regexp.QuoteMeta(from) + `"?\s*\)`)
-	neu := fn + `("` + to + `")`
+	neu := func(fn, id string) (string, bool) {
+		x, ok := to[resourceKind[fn]+":"+id]
+		return x, ok
+	}
 	for _, s := range d.secs {
-		if s.kind == kind && unq(s.attrs["id"]) == from {
-			s.set("id", `"`+to+`"`)
+		if id, ok := to[s.key]; ok {
+			s.set("id", `"`+id+`"`)
 			s.key = keyOf(s)
 			continue
 		}
-		if re.MatchString(s.header) {
-			h := re.ReplaceAllLiteralString(s.header, neu)
+		if h := calls(s.header, neu); h != s.header {
 			if k, a, err := parseHeader(h); err == nil {
 				s.header, s.kind, s.attrs = h, k, a
 			}
 		}
+	}
+	for _, s := range d.secs {
 		for i := range s.props {
-			if strings.Contains(s.props[i].raw, fn) {
-				s.props[i].raw = re.ReplaceAllLiteralString(s.props[i].raw, neu)
-			}
+			s.props[i].raw = calls(s.props[i].raw, neu)
 		}
 	}
+}
+
+// users lists, for each sub-resource, the properties that use it and their
+// sections.
+func (d *doc) users() map[string]map[string]string {
+	m := map[string]map[string]string{}
+	for _, s := range d.secs {
+		for _, p := range s.props {
+			calls(p.raw, func(fn, id string) (string, bool) {
+				if k := "sub_resource:" + id; fn == "SubResource" {
+					if m[k] == nil {
+						m[k] = map[string]string{}
+					}
+					m[k][s.key+"\x00"+p.key] = s.key
+				}
+				return "", false
+			})
+		}
+	}
+	return m
 }
 
 // settleIDs makes sure that one number means one resource on both sides. Two
@@ -264,9 +335,27 @@ func settleIDs(b, o, t *doc) {
 			byPath[s.attrs["type"]+s.attrs["path"]] = unq(s.attrs["id"])
 		}
 	}
-	type job struct{ kind, from, to string }
-	var jobs []job
-	ti := t.index()
+	jobs, taken := map[string]string{}, map[string]bool{}
+	ti, mine := t.index(), o.index()
+	// Godot derives the ids from the name of the scene, so two people who add
+	// equal shapes get equal ids. They only mean one thing if one place uses it.
+	uo, ut := o.users(), t.users()
+	known := map[string]bool{}
+	var shared func(k string) bool
+	shared = func(k string) bool {
+		if v, ok := known[k]; ok {
+			return v
+		}
+		known[k] = false // also ends a circle
+		yes := len(uo[k]) == 0 && len(ut[k]) == 0
+		for u, sec := range uo[k] {
+			if _, both := ut[k][u]; both && (!strings.HasPrefix(sec, "sub_resource:") || bi[sec] != nil || shared(sec)) {
+				yes = true
+			}
+		}
+		known[k] = yes
+		return yes
+	}
 	for _, s := range o.secs {
 		if s.kind != "ext_resource" && s.kind != "sub_resource" || bi[s.key] != nil {
 			continue
@@ -274,14 +363,18 @@ func settleIDs(b, o, t *doc) {
 		id := unq(s.attrs["id"])
 		if s.kind == "ext_resource" {
 			if same, ok := byPath[s.attrs["type"]+s.attrs["path"]]; ok {
-				if same != id && o.index()[s.kind+":"+same] == nil {
-					jobs = append(jobs, job{s.kind, id, same})
+				k := s.kind + ":" + same
+				if !taken[k] && (same == id || mine[k] == nil || bi[k] == nil) {
+					taken[k] = true
+					if same != id {
+						jobs[s.key] = same
+					}
+					continue
 				}
-				continue
 			}
 		}
 		x := ti[s.key]
-		if x == nil || s.kind == "sub_resource" && x.same(s) {
+		if x == nil || s.kind == "sub_resource" && x.same(s) && shared(s.key) {
 			continue
 		}
 		neu := ""
@@ -292,14 +385,9 @@ func settleIDs(b, o, t *doc) {
 			}
 		}
 		used[s.kind+":"+neu] = true
-		jobs = append(jobs, job{s.kind, id, neu})
+		jobs[s.key] = neu
 	}
-	for i, j := range jobs { // in two steps, so that swapped numbers do not mix
-		o.renumber(j.kind, j.from, fmt.Sprintf("\x01%d", i))
-	}
-	for i, j := range jobs {
-		o.renumber(j.kind, fmt.Sprintf("\x01%d", i), j.to)
-	}
+	o.renumber(jobs)
 }
 
 // ---- Values that are collections
@@ -310,7 +398,7 @@ var strRe = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
 // enabled plugins.
 func mergeSet(b, o, t string) (string, bool) {
 	open, shut := "[", "]"
-	if strings.HasPrefix(strings.TrimSpace(o), "PackedStringArray(") {
+	if strings.Contains(o+t, "PackedStringArray(") {
 		open, shut = "PackedStringArray(", ")"
 	}
 	read := func(s string) (map[string]bool, []string, bool) {
